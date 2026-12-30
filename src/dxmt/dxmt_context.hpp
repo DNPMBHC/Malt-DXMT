@@ -552,8 +552,11 @@ public:
 
   void attachResidencySet(ResidencySetManager *mgr) {
     residency_mgr_.store(mgr, std::memory_order_release);
-    if (mgr && mgr->enabled() && dummy_cbuffer_) {
-      mgr->addStaticResource(dummy_cbuffer_);
+    if (mgr && mgr->enabled()) {
+      if (dummy_cbuffer_)
+        mgr->addStaticResource(dummy_cbuffer_);
+      if (timestamp_dummy_buf_)
+        mgr->addStaticResource(timestamp_dummy_buf_);
     }
   }
 
@@ -604,8 +607,12 @@ public:
   makeResident(Buffer *buffer, uint64_t viewId, bool read = true, bool write = false) {
     auto allocation = buffer->current();
     if (auto *mgr = residency_mgr_.load(std::memory_order_acquire);
-        mgr && mgr->ensureResident(allocation, allocation->buffer()))
+        mgr && mgr->ensureResident(allocation, allocation->buffer())) {
+      auto &view = buffer->view_(viewId, allocation);
+      if (view.texture.handle != allocation->buffer().handle)
+        mgr->ensureResourceResident(view.resident_token, view.texture);
       return;
+    }
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
     if (CheckResourceResidency(buffer->residency(viewId, allocation), encoder_id, requested)) {
@@ -616,9 +623,14 @@ public:
   void
   makeResident(Texture *texture, uint64_t viewId, bool read = true, bool write = false) {
     auto allocation = texture->current();
+    WMT::Resource parent_res = allocation->residencyResource();
     if (auto *mgr = residency_mgr_.load(std::memory_order_acquire);
-        mgr && mgr->ensureResident(allocation, allocation->residencyResource()))
+        mgr && mgr->ensureResident(allocation, parent_res)) {
+      auto &view = texture->view(viewId, allocation);
+      if (view.texture.handle != parent_res.handle)
+        mgr->ensureResourceResident(view.resident_token, view.texture);
       return;
+    }
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
     auto &view = texture->view(viewId, allocation);
@@ -921,6 +933,8 @@ private:
   WMT::Reference<WMT::Buffer> dummy_cbuffer_;
   void *dummy_cbuffer_host_;
   WMTBufferInfo dummy_cbuffer_info_;
+  WMT::Reference<WMT::Buffer> timestamp_dummy_buf_;
+  WMT::Reference<WMT::Fence> timestamp_fence_;
 
   EncoderData encoder_head = {EncoderType::Null, nullptr, ~0ull};
   EncoderData *encoder_last = &encoder_head;

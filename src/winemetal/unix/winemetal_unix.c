@@ -1714,14 +1714,16 @@ encode_render_commands_ex(
         encoder = [cmdbuf renderCommandEncoderWithDescriptor:cont_desc];
         [cont_desc release];
         if (fence)
-          [encoder waitForFence:fence beforeStages:(MTLRenderStageVertex | MTLRenderStageObject | MTLRenderStageMesh)];
+          [encoder waitForFence:fence
+                   beforeStages:(MTLRenderStageVertex | MTLRenderStageObject | MTLRenderStageMesh |
+                                 MTLRenderStageFragment)];
         if (shadow)
           replay_render_state_shadow(encoder, shadow);
         *io_encoder = encoder;
       } else {
         [encoder memoryBarrierWithScope:(MTLBarrierScopeBuffers | MTLBarrierScopeTextures)
                             afterStages:MTLRenderStageFragment
-                           beforeStages:MTLRenderStageVertex];
+                           beforeStages:(MTLRenderStageVertex | MTLRenderStageFragment)];
       }
       break;
     }

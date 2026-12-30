@@ -64,6 +64,12 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
                                 WMTResourceHazardTrackingModeUntracked;
   dummy_cbuffer_ = device.newBuffer(dummy_cbuffer_info_);
   std::memset(dummy_cbuffer_info_.memory.get(), 0, 65536);
+  WMTBufferInfo ts_dummy_info = {};
+  ts_dummy_info.length = 256;
+  ts_dummy_info.memory.set(nullptr);
+  ts_dummy_info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
+  timestamp_dummy_buf_ = device.newBuffer(ts_dummy_info);
+  timestamp_fence_ = device.newFence();
   cpu_buffer_chunks_.emplace_back();
   barrier_event_ = device_.newEvent();
   for (unsigned i = 0; i < kParityLane; i++) {
@@ -1222,6 +1228,12 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   };
 
   std::vector<obj_handle_t> f_w_pre, f_w_frag, f_u_pre, f_u_frag;
+  FenceSet pending_ts_wait;
+  bool wait_ts_fence = false;
+  FenceSet active_chunk_fences;
+  bool chunk_barrier_triggered = false;
+  uint64_t chunk_min_enc_id = ~0ull;
+  uint64_t chunk_max_enc_id = 0;
   auto flush_batch = [&]() {
     if (batch.empty())
       return;
@@ -1234,6 +1246,35 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 
   while (encoder_index) {
     auto current = encoders[encoder_count - encoder_index];
+    if (current->id != ~0ull) {
+      if (chunk_min_enc_id == ~0ull) {
+        chunk_min_enc_id = current->id;
+        chunk_max_enc_id = current->id;
+      } else {
+        uint64_t next_min = std::min(chunk_min_enc_id, current->id);
+        uint64_t next_max = std::max(chunk_max_enc_id, current->id);
+        if ((next_max - next_min) >= (kParityLane - 32)) {
+          // Guard against intra-command-buffer fence_pool_ wraparound when > ~240 render passes occur.
+          flush_batch();
+          barrierOnQueue(cmdbuf);
+          pending_ts_wait = {};
+          wait_ts_fence = false;
+          active_chunk_fences = {};
+          chunk_barrier_triggered = true;
+          chunk_min_enc_id = current->id;
+          chunk_max_enc_id = current->id;
+        } else {
+          chunk_min_enc_id = next_min;
+          chunk_max_enc_id = next_max;
+        }
+      }
+    }
+    if (chunk_barrier_triggered) {
+      // Pre-barrier passes are ordered by barrierOnQueue; drop stale fence waits so wrapped IDs cannot self-wait.
+      current->fence_wait.intersect(active_chunk_fences);
+      if (current->type == EncoderType::Render)
+        static_cast<RenderEncoderData *>(current)->fence_wait_vertex.intersect(active_chunk_fences);
+    }
     switch (current->type) {
     case EncoderType::Render: {
       auto data = static_cast<RenderEncoderData *>(current);
@@ -1293,6 +1334,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       }
       if (batch_encode_enabled_ && data->gs_arg_marshal_tasks.empty() && data->ts_arg_marshal_tasks.empty()) {
         f_w_pre.clear(); f_w_frag.clear(); f_u_pre.clear(); f_u_frag.clear();
+        if (wait_ts_fence && timestamp_fence_)
+          f_w_pre.push_back(timestamp_fence_.handle);
         data->fence_wait.forEach(
             data->fence_wait_vertex,
             [&](auto id) { f_w_pre.push_back(fence_pool_[id].handle); },
@@ -1303,6 +1346,10 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
             [&](auto id) { f_u_frag.push_back(fence_pool_[id].handle); },
             [&](auto id) { f_u_pre.push_back(fence_pool_[id].handle); }
         );
+        active_chunk_fences.merge(data->fence_update_vertex);
+        active_chunk_fences.merge(data->fence_update);
+        pending_ts_wait.merge(data->fence_update_vertex);
+        pending_ts_wait.merge(data->fence_update);
         WMTBatchPassDesc p{};
         p.type = WMTBatchPassRender;
         p.flags = (data->use_geometry ? WMTBatchFlagHasGeom : 0u) |
@@ -1322,6 +1369,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       flush_batch();
       auto gpu_buffer_ = data->allocated_argbuf;
       auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
+      if (wait_ts_fence && timestamp_fence_)
+        encoder.waitForFence(timestamp_fence_, WMTRenderStagePreRaster);
       data->fence_wait.forEach(
           data->fence_wait_vertex, // if a fence is waited pre-raster, no need to wait again at fragment
           [&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStagePreRaster); },
@@ -1410,14 +1459,22 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           [&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); },
           [&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStagePreRaster); }
       );
+      active_chunk_fences.merge(data->fence_update_vertex);
+      active_chunk_fences.merge(data->fence_update);
+      pending_ts_wait.merge(data->fence_update_vertex);
+      pending_ts_wait.merge(data->fence_update);
       encoder.endEncoding();
       data->~RenderEncoderData();
       break;
     }
     case EncoderType::Compute: {
       auto data = static_cast<ComputeEncoderData *>(current);
+      active_chunk_fences.merge(data->fence_update);
+      pending_ts_wait.merge(data->fence_update);
       if (batch_encode_enabled_) {
         f_w_pre.clear(); f_u_pre.clear();
+        if (wait_ts_fence && timestamp_fence_)
+          f_w_pre.push_back(timestamp_fence_.handle);
         data->fence_wait.forEach([&](auto id) { f_w_pre.push_back(fence_pool_[id].handle); });
         data->fence_update.forEach([&](auto id) { f_u_pre.push_back(fence_pool_[id].handle); });
         WMTBatchPassDesc p{};
@@ -1433,6 +1490,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       }
       flush_batch();
       auto encoder = cmdbuf.computeCommandEncoder(true);
+      if (wait_ts_fence && timestamp_fence_)
+        encoder.waitForFence(timestamp_fence_);
       data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
       struct wmtcmd_compute_setbuffer setcmd;
       setcmd.type = WMTComputeCommandSetBuffer;
@@ -1451,8 +1510,12 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     }
     case EncoderType::Blit: {
       auto data = static_cast<BlitEncoderData *>(current);
+      active_chunk_fences.merge(data->fence_update);
+      pending_ts_wait.merge(data->fence_update);
       if (batch_encode_enabled_) {
         f_w_pre.clear(); f_u_pre.clear();
+        if (wait_ts_fence && timestamp_fence_)
+          f_w_pre.push_back(timestamp_fence_.handle);
         data->fence_wait.forEach([&](auto id) { f_w_pre.push_back(fence_pool_[id].handle); });
         data->fence_update.forEach([&](auto id) { f_u_pre.push_back(fence_pool_[id].handle); });
         WMTBatchPassDesc p{};
@@ -1466,6 +1529,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       }
       flush_batch();
       auto encoder = cmdbuf.blitCommandEncoder();
+      if (wait_ts_fence && timestamp_fence_)
+        encoder.waitForFence(timestamp_fence_);
       data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
       encoder.encodeCommands(&data->cmd_head);
       data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id]); });
@@ -1476,11 +1541,15 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::Present: {
       flush_batch();
       auto data = static_cast<PresentData *>(current);
+      active_chunk_fences.merge(data->fence_update);
+      pending_ts_wait.merge(data->fence_update);
       auto t0 = clock::now();
       Presenter::MailboxTicket ticket;
       auto drawable = data->presenter->encodeCommands(
           cmdbuf, data->backbuffer, data->metadata,
           [&](WMT::RenderCommandEncoder encoder) {
+            if (wait_ts_fence && timestamp_fence_)
+              encoder.waitForFence(timestamp_fence_, WMTRenderStageFragment);
             data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
           },
           [&](WMT::RenderCommandEncoder encoder) {
@@ -1488,6 +1557,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           },
           data->allow_mailbox, &ticket,
           [&](WMT::BlitCommandEncoder encoder) {
+            if (wait_ts_fence && timestamp_fence_)
+              encoder.waitForFence(timestamp_fence_);
             data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
           },
           [&](WMT::BlitCommandEncoder encoder) {
@@ -1511,6 +1582,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     }
     case EncoderType::Clear: {
       auto data = static_cast<ClearEncoderData *>(current);
+      active_chunk_fences.merge(data->fence_update);
+      pending_ts_wait.merge(data->fence_update);
       {
         auto *rp_storage = static_cast<WMTRenderPassInfo *>(
             allocate_cpu_heap(sizeof(WMTRenderPassInfo), alignof(WMTRenderPassInfo))
@@ -1541,6 +1614,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         info.render_target_array_length = data->array_length;
         if (batch_encode_enabled_) {
           f_w_frag.clear(); f_u_frag.clear();
+          if (wait_ts_fence && timestamp_fence_)
+            f_w_frag.push_back(timestamp_fence_.handle);
           data->fence_wait.forEach([&](auto id) { f_w_frag.push_back(fence_pool_[id].handle); });
           data->fence_update.forEach([&](auto id) { f_u_frag.push_back(fence_pool_[id].handle); });
           WMTBatchPassDesc p{};
@@ -1556,6 +1631,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         flush_batch();
         auto encoder = cmdbuf.renderCommandEncoder(info);
         encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
+        if (wait_ts_fence && timestamp_fence_)
+          encoder.waitForFence(timestamp_fence_, WMTRenderStageFragment);
         data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
         data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
         encoder.endEncoding();
@@ -1565,6 +1642,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     }
     case EncoderType::Resolve: {
       auto data = static_cast<ResolveEncoderData *>(current);
+      active_chunk_fences.merge(data->fence_update);
+      pending_ts_wait.merge(data->fence_update);
       {
         auto *rp_storage = static_cast<WMTRenderPassInfo *>(
             allocate_cpu_heap(sizeof(WMTRenderPassInfo), alignof(WMTRenderPassInfo))
@@ -1578,6 +1657,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 
         if (batch_encode_enabled_) {
           f_w_frag.clear(); f_u_frag.clear();
+          if (wait_ts_fence && timestamp_fence_)
+            f_w_frag.push_back(timestamp_fence_.handle);
           data->fence_wait.forEach([&](auto id) { f_w_frag.push_back(fence_pool_[id].handle); });
           data->fence_update.forEach([&](auto id) { f_u_frag.push_back(fence_pool_[id].handle); });
           WMTBatchPassDesc p{};
@@ -1593,6 +1674,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         flush_batch();
         auto encoder = cmdbuf.renderCommandEncoder(info);
         encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
+        if (wait_ts_fence && timestamp_fence_)
+          encoder.waitForFence(timestamp_fence_, WMTRenderStageFragment);
         data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
         data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
         encoder.endEncoding();
@@ -1614,6 +1697,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 
       auto begin_scaler = cmdbuf.blitCommandEncoder();
       begin_scaler.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
+      if (wait_ts_fence && timestamp_fence_)
+        begin_scaler.waitForFence(timestamp_fence_);
       data->fence_wait.forEach([&](auto id) { begin_scaler.waitForFence(fence_pool_[id]); });
       begin_scaler.updateFence(data->scaler->fence());
       begin_scaler.endEncoding();
@@ -1628,6 +1713,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       end_scaler.waitForFence(data->scaler->fence());
       end_scaler.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
       data->fence_update.forEach([&](auto id) { end_scaler.updateFence(fence_pool_[id]); });
+      active_chunk_fences.merge(data->fence_update);
+      pending_ts_wait.merge(data->fence_update);
       end_scaler.endEncoding();
 
       if (used_direct_mailbox) {
@@ -1666,7 +1753,16 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     }
     case EncoderType::SignalEvent: {
       auto data = static_cast<SignalEventData *>(current);
-      if (batch_encode_enabled_) {
+      if (wait_ts_fence) {
+        flush_batch();
+        barrierOnQueue(cmdbuf);
+        pending_ts_wait = {};
+        wait_ts_fence = false;
+        active_chunk_fences = {};
+        chunk_barrier_triggered = true;
+        chunk_min_enc_id = ~0ull;
+        chunk_max_enc_id = 0;
+      } else if (batch_encode_enabled_) {
         WMTBatchPassDesc p{};
         p.type = WMTBatchPassSignalEvent;
         p.event = data->event.handle;
@@ -1682,7 +1778,16 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     }
     case EncoderType::WaitForEvent: {
       auto data = static_cast<WaitForEventData *>(current);
-      if (batch_encode_enabled_) {
+      if (wait_ts_fence) {
+        flush_batch();
+        barrierOnQueue(cmdbuf);
+        pending_ts_wait = {};
+        wait_ts_fence = false;
+        active_chunk_fences = {};
+        chunk_barrier_triggered = true;
+        chunk_min_enc_id = ~0ull;
+        chunk_max_enc_id = 0;
+      } else if (batch_encode_enabled_) {
         WMTBatchPassDesc p{};
         p.type = WMTBatchPassWaitEvent;
         p.event = data->event.handle;
@@ -1702,6 +1807,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 
       auto begin_scaler = cmdbuf.blitCommandEncoder();
       begin_scaler.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
+      if (wait_ts_fence && timestamp_fence_)
+        begin_scaler.waitForFence(timestamp_fence_);
       data->fence_wait.forEach([&](auto id) { begin_scaler.waitForFence(fence_pool_[id]); });
       begin_scaler.updateFence(data->scaler->fence());
       begin_scaler.endEncoding();
@@ -1715,20 +1822,16 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       end_scaler.waitForFence(data->scaler->fence());
       end_scaler.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
       data->fence_update.forEach([&](auto id) { end_scaler.updateFence(fence_pool_[id]); });
+      active_chunk_fences.merge(data->fence_update);
+      pending_ts_wait.merge(data->fence_update);
       end_scaler.endEncoding();
       data->~TemporalUpscaleData();
       break;
     }
     case EncoderType::SampleTimestamp: {
-      flush_batch();
       auto data = static_cast<SampleTimestampData *>(current);
       if (auto readback = readbacks.timestamp.get(); readback->sampleBuffer()) {
-
-        /**
-        Since Metal driver may change the execution order of encoders, implement a "barrier" to prevent that
-        FIXME: Not an elegant implementation, should get rid of it when fence-based synchronization is done
-        */
-        barrierOnQueue(cmdbuf);
+        flush_batch();
 
         WMTSampleBufferAttachmentInfo sample_buffer_info{};
         sample_buffer_info.sample_buffer = readback->sampleBuffer();
@@ -1736,22 +1839,26 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         sample_buffer_info.end_of_encoder_sample_index = ~0ull; /* MTLCounterDontSample */
         auto encoder = cmdbuf.blitCommandEncoderWithSampleBuffers(&sample_buffer_info, 1);
         encoder.setLabel(WMT::String::string("SampleTimestamp", WMTUTF8StringEncoding));
+        if (wait_ts_fence && timestamp_fence_)
+          encoder.waitForFence(timestamp_fence_);
+        pending_ts_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
         {
-          /**
-          `sampleBufferAttachments` does not work when the blit encoder is empty, just do something
-          FIXME: potential perf overhead? 
-          */
+          /* sampleBufferAttachments requires at least one blit command; write a dedicated private dummy buffer. */
           struct wmtcmd_blit_fillbuffer fill;
           fill.next.set(nullptr);
           fill.type = WMTBlitCommandFillBuffer;
-          fill.buffer = dummy_cbuffer_;
+          fill.buffer = timestamp_dummy_buf_;
           fill.offset = 0;
           fill.length = 4;
           fill.value = 0;
           MTLBlitCommandEncoder_encodeCommands(encoder, (const struct wmtcmd_base *)&fill);
         }
+        if (timestamp_fence_) {
+          encoder.updateFence(timestamp_fence_);
+          wait_ts_fence = true;
+        }
+        pending_ts_wait = {};
         encoder.endEncoding();
-
       } else {
         // Use timestamp from command buffer's `gpuEndTime`
       }
@@ -1861,12 +1968,13 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       auto render = reinterpret_cast<RenderEncoderData *>(former);
       auto clear = reinterpret_cast<ClearEncoderData *>(latter);
 
-      // DontCare can be used because it's going to be cleared anyway
-      // just keep in mind DontCare != DontStore
-      if (clear->clear_dsv & 1 && render->depth.attachment == clear->attachment)
-        render->depth.store_action = WMTStoreActionDontCare;
-      if (clear->clear_dsv & 2 && render->stencil.attachment == clear->attachment)
-        render->stencil.store_action = WMTStoreActionDontCare;
+      // DontCare can only be used when the subsequent clear covers all rendered slices.
+      if (clear->array_length >= render->render_target_array_length) {
+        if (clear->clear_dsv & 1 && render->depth.attachment == clear->attachment)
+          render->depth.store_action = WMTStoreActionDontCare;
+        if (clear->clear_dsv & 2 && render->stencil.attachment == clear->attachment)
+          render->stencil.store_action = WMTStoreActionDontCare;
+      }
     }
     if (former->type == EncoderType::Render && latter->type == EncoderType::Resolve) {
       auto render = reinterpret_cast<RenderEncoderData *>(former);
@@ -1877,7 +1985,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
         result.src->resolve_attachment = result.dst;
         render->fence_update.merge(resolve->fence_update);
         render->fence_wait.merge(resolve->fence_wait);
-        render->fence_wait.subtract(resolve->fence_update);
+        render->fence_wait.subtract(render->fence_update);
+        render->fence_wait.subtract(render->fence_update_vertex);
 
         currentFrameStatistics().resolve_pass_optimized++;
         resolve->~ResolveEncoderData();
@@ -1994,6 +2103,8 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
     return false;
   if (r0->render_target_array_length != r1->render_target_array_length)
     return false;
+  if (r0->default_raster_sample_count != r1->default_raster_sample_count)
+    return false;
   /**
   In case two encoder has different argument buffer
   It can be further optimized by inserting extra setBuffer() calls
@@ -2003,6 +2114,8 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
     return false;
   if (r0->dsv_planar_flags & 1) {
     if (r0->depth.attachment != r1->depth.attachment)
+      return false;
+    if (r0->depth.depth_plane != r1->depth.depth_plane)
       return false;
     if (r0->dsv_readonly_flags & 1) {
       if (r1->depth.load_action == WMTLoadActionClear)
@@ -2016,6 +2129,8 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
   }
   if (r0->dsv_planar_flags & 2) {
     if (r0->stencil.attachment != r1->stencil.attachment)
+      return false;
+    if (r0->stencil.depth_plane != r1->stencil.depth_plane)
       return false;
     if (r0->dsv_readonly_flags & 2) {
       if (r1->stencil.load_action == WMTLoadActionClear)
@@ -2049,6 +2164,9 @@ ArgumentEncodingContext::isClearColorSignatureMatched(ClearEncoderData *clear, R
   for (unsigned i = 0; i < render->render_target_count; i++) {
     auto &attachment = render->colors[i];
     if (attachment.attachment == clear->attachment) {
+      if (attachment.depth_plane != 0 &&
+          clear->attachment->allocation->descriptor->textureType() == WMTTextureType3D)
+        continue;
       return &attachment;
     }
   }

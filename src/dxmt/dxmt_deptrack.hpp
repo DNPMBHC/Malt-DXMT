@@ -142,6 +142,14 @@ public:
   }
 
   FenceSet &
+  intersect(const FenceSet &set) {
+    for (int i = 0; i < kParity; i++) {
+      storage_[i] &= set.storage_[i];
+    }
+    return *this;
+  }
+
+  FenceSet &
   mergeWithLaneMaskOff(const FenceSet &set, const LaneStorage &mask) {
     for (int i = 0; i < kParity; i++) {
       storage_[i] |= (set.storage_[i] & (kAllLaneMask & ~mask));

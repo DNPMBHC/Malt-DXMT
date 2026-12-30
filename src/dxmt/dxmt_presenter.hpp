@@ -193,6 +193,7 @@ private:
   std::array<WMT::Reference<WMT::Texture>, kMailboxSlots> mailbox_textures_;
   WMT::Reference<WMT::CommandQueue> present_queue_;
   WMT::Reference<WMT::SharedEvent> present_event_;
+  obj_handle_t present_residency_set_ = NULL_OBJECT_HANDLE;
   dxmt::thread present_thread_;
   std::atomic<uint64_t> mailbox_submitted_count_{0};
   std::atomic<uint64_t> mailbox_presented_count_{0};

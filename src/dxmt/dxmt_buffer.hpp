@@ -78,6 +78,7 @@ struct BufferView {
   WMT::Reference<WMT::Texture> texture;
   uint64_t gpu_resource_id;
   uint64_t suballocation_texel;
+  mutable uint64_t resident_token = 0;
   DXMT_RESOURCE_RESIDENCY_STATE residency{};
 
   BufferView(WMT::Reference<WMT::Texture> &&texture, uint64_t gpu_resource_id, uint64_t suballocation_texel) :

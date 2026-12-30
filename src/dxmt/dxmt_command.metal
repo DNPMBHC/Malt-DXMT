@@ -314,7 +314,7 @@ struct DXMTPresentMetadata {
 };
 
 float3 to_srgb(float3 linear) {
-  return select(1.055 * pow(linear, 1.0 / 2.4) - 0.055, linear * 12.92, linear < 0.0031308); 
+  return select(1.055 * pow(max(linear, 0.0), 1.0 / 2.4) - 0.055, linear * 12.92, linear < 0.0031308);
 }
 
 [[fragment]] float4 fs_present_quad(

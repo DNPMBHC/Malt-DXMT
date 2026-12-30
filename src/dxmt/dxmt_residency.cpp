@@ -145,6 +145,25 @@ ResidencySetManager::ensureResident(Allocation *allocation, WMT::Resource resour
   return true;
 }
 
+bool
+ResidencySetManager::ensureResourceResident(uint64_t &token_slot, WMT::Resource resource) {
+  if (!enabled() || resource.handle == NULL_OBJECT_HANDLE)
+    return false;
+  if (token_slot == token_)
+    return true;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!alive_.load(std::memory_order_relaxed))
+    return false;
+  if (token_slot != token_) {
+    token_slot = token_;
+    pending_add_.emplace_back(resource);
+    has_pending_.store(true, std::memory_order_release);
+    if (trace_enabled_)
+      total_adds_.fetch_add(1, std::memory_order_relaxed);
+  }
+  return true;
+}
+
 void
 ResidencySetManager::enqueueRemove(WMT::Resource resource) {
   if (resource.handle == NULL_OBJECT_HANDLE)

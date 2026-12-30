@@ -97,6 +97,7 @@ Presenter::startMailboxThreadIfNeeded() {
     return;
   present_queue_ = device_.newCommandQueue(8);
   present_event_ = device_.newSharedEvent();
+  present_residency_set_ = MTLResidencySet_create(device_, present_queue_, kMailboxSlots);
   present_next_seq_ = 0;
   cached_present_done_seq_.store(0, std::memory_order_release);
   present_thread_ = dxmt::thread([this]() { this->presentThreadMain(); });
@@ -172,6 +173,17 @@ Presenter::ensureMailboxResourcesLocked() {
     return true;
   }
 
+  std::array<WMT::Reference<WMT::Texture>, kMailboxSlots> old_refs;
+  std::array<obj_handle_t, kMailboxSlots> old_handles = {};
+  uint32_t old_count = 0;
+  std::array<obj_handle_t, kMailboxSlots> new_handles = {};
+  for (size_t i = 0; i < kMailboxSlots; i++) {
+    if (mailbox_textures_[i]) {
+      old_handles[old_count++] = mailbox_textures_[i].handle;
+      old_refs[i] = std::move(mailbox_textures_[i]);
+    }
+  }
+
   for (size_t i = 0; i < kMailboxSlots; i++) {
     WMTTextureInfo info = {};
     info.type = WMTTextureType2D;
@@ -192,13 +204,24 @@ Presenter::ensureMailboxResourcesLocked() {
       mailbox_height_ = 0;
       mailbox_format_ = WMTPixelFormatInvalid;
       mailbox_ready_.store(false, std::memory_order_release);
+      if (present_residency_set_ && old_count > 0)
+        MTLResidencySet_updateBatch(present_residency_set_, nullptr, 0, old_handles.data(), old_count, 1);
       WARN("DXMT Presenter: failed to allocate mailbox textures ", width, "x", height);
       return false;
     }
+    new_handles[i] = mailbox_textures_[i].handle;
     mailbox_slot_seq_[i] = 0;
     mailbox_slot_encoded_seq_[i] = 0;
     mailbox_slot_completed_seq_[i] = 0;
     mailbox_slot_present_seq_[i] = 0;
+  }
+  if (present_residency_set_) {
+    MTLResidencySet_updateBatch(
+        present_residency_set_,
+        new_handles.data(), (uint32_t)kMailboxSlots,
+        old_count > 0 ? old_handles.data() : nullptr, old_count,
+        1
+    );
   }
   mailbox_width_ = width;
   mailbox_height_ = height;
@@ -471,6 +494,10 @@ Presenter::shutdownMailbox() {
   }
   for (size_t i = 0; i < kMailboxSlots; i++)
     mailbox_textures_[i] = nullptr;
+  if (present_residency_set_) {
+    MTLResidencySet_destroy(present_residency_set_, present_queue_);
+    present_residency_set_ = NULL_OBJECT_HANDLE;
+  }
   present_queue_ = nullptr;
   present_event_ = nullptr;
 }

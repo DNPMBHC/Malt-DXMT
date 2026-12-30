@@ -90,6 +90,12 @@ TextureAllocation::TextureAllocation(
 
 void
 TextureAllocation::free(){
+  for (auto &v : cached_view_) {
+    if (v && v->resident_token) {
+      ResidencySetManager::scheduleRemove(v->resident_token, v->texture);
+      v->resident_token = 0;
+    }
+  }
   if (uint64_t tok = resident_token()) {
     ResidencySetManager::scheduleRemove(tok, residencyResource());
   }

@@ -956,7 +956,11 @@ public:
       chosen = find_free();
     }
     if (chosen < 0) {
-      // Never rename to an allocation still being copied by present_queue_.
+      // Extreme stall fallback: drain present_queue_ so we never overwrite a texture still being copied.
+      presenter->drainMailbox();
+      chosen = find_free();
+    }
+    if (chosen < 0) {
       return;
     }
     backbuffer_alloc_index_ = (uint32_t)chosen;
@@ -1161,6 +1165,11 @@ public:
   };
 
   void UpdateStatistics(const FrameStatisticsContainer& statistics, uint64_t frame_id) {
+#ifndef DXMT_DEBUG
+    (void)statistics;
+    (void)frame_id;
+    return;
+#else
     hud.begin();
     auto &frame = statistics.at(frame_id - 1); // show the previous one frame statistics
     auto &average = statistics.average();
@@ -1239,6 +1248,7 @@ public:
       }
     }
     hud.end();
+#endif
   }
 
   BOOL STDMETHODCALLTYPE IsTemporaryMonoSupported() final { return FALSE; };

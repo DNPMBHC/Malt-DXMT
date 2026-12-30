@@ -222,6 +222,141 @@ static int run_barrier_test(ID3D11Device *dev, ID3D11DeviceContext *ctx, PFN_D3D
     return failed == 0 ? 0 : 1;
 }
 
+static const char *kBarrierFragReadHLSL =
+    "StructuredBuffer<uint> srvBuf : register(t0);\n"
+    "struct VSOut { float4 pos : SV_POSITION; };\n"
+    "VSOut VSFragRead(uint vid : SV_VertexID) {\n"
+    "    float2 pts[3] = { float2(-1.0, -1.0), float2(-1.0, 3.0), float2(3.0, -1.0) };\n"
+    "    VSOut o; o.pos = float4(pts[vid], 0.0, 1.0); return o;\n"
+    "}\n"
+    "float4 PSFragRead(VSOut i) : SV_TARGET {\n"
+    "    uint v = srvBuf[0];\n"
+    "    return float4(\n"
+    "        float((v >> 0) & 255u) / 255.0,\n"
+    "        float((v >> 8) & 255u) / 255.0,\n"
+    "        float((v >> 16) & 255u) / 255.0,\n"
+    "        float((v >> 24) & 255u) / 255.0\n"
+    "    );\n"
+    "}\n";
+
+static int run_frag_frag_barrier_test(ID3D11Device *dev, ID3D11DeviceContext *ctx, PFN_D3DCompile pCompile, int iters) {
+    ID3DBlob *vsW = compile_hlsl(pCompile, kBarrierWriteHLSL, "VSWrite", "vs_5_0");
+    ID3DBlob *psW = compile_hlsl(pCompile, kBarrierWriteHLSL, "PSWrite", "ps_5_0");
+    ID3DBlob *vsR = compile_hlsl(pCompile, kBarrierFragReadHLSL, "VSFragRead", "vs_5_0");
+    ID3DBlob *psR = compile_hlsl(pCompile, kBarrierFragReadHLSL, "PSFragRead", "ps_5_0");
+    if (!vsW || !psW || !vsR || !psR) return 2;
+
+    ID3D11VertexShader *pVSW = NULL, *pVSR = NULL;
+    ID3D11PixelShader *pPSW = NULL, *pPSR = NULL;
+    ID3D11Device_CreateVertexShader(dev, ID3D10Blob_GetBufferPointer(vsW), ID3D10Blob_GetBufferSize(vsW), NULL, &pVSW);
+    ID3D11Device_CreatePixelShader(dev, ID3D10Blob_GetBufferPointer(psW), ID3D10Blob_GetBufferSize(psW), NULL, &pPSW);
+    ID3D11Device_CreateVertexShader(dev, ID3D10Blob_GetBufferPointer(vsR), ID3D10Blob_GetBufferSize(vsR), NULL, &pVSR);
+    ID3D11Device_CreatePixelShader(dev, ID3D10Blob_GetBufferPointer(psR), ID3D10Blob_GetBufferSize(psR), NULL, &pPSR);
+    ID3D10Blob_Release(vsW); ID3D10Blob_Release(psW);
+    ID3D10Blob_Release(vsR); ID3D10Blob_Release(psR);
+
+    D3D11_TEXTURE2D_DESC td = {0};
+    td.Width = 64; td.Height = 64; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ID3D11Texture2D *rt = NULL, *st = NULL;
+    ID3D11Device_CreateTexture2D(dev, &td, NULL, &rt);
+    td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ID3D11Device_CreateTexture2D(dev, &td, NULL, &st);
+    ID3D11RenderTargetView *rtv = NULL;
+    ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)rt, NULL, &rtv);
+
+    D3D11_BUFFER_DESC bd = {0};
+    bd.ByteWidth = 64; bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+    bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    bd.StructureByteStride = 4;
+    uint32_t init_zero[16] = {0};
+    D3D11_SUBRESOURCE_DATA init = { init_zero, 0, 0 };
+    ID3D11Buffer *buf = NULL;
+    ID3D11Device_CreateBuffer(dev, &bd, &init, &buf);
+
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uavd = {0};
+    uavd.Format = DXGI_FORMAT_UNKNOWN; uavd.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    uavd.Buffer.NumElements = 16;
+    ID3D11UnorderedAccessView *uav = NULL;
+    ID3D11Device_CreateUnorderedAccessView(dev, (ID3D11Resource *)buf, &uavd, &uav);
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvd = {0};
+    srvd.Format = DXGI_FORMAT_UNKNOWN; srvd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    srvd.Buffer.NumElements = 16;
+    ID3D11ShaderResourceView *srv = NULL;
+    ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)buf, &srvd, &srv);
+
+    D3D11_BUFFER_DESC cbd = {0};
+    cbd.ByteWidth = 16; cbd.Usage = D3D11_USAGE_DYNAMIC;
+    cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    ID3D11Buffer *cb = NULL;
+    ID3D11Device_CreateBuffer(dev, &cbd, NULL, &cb);
+
+    D3D11_VIEWPORT vp = { 0, 0, 64, 64, 0, 1 };
+    int passed = 0, failed = 0;
+    uint32_t last_got = 0, last_exp = 0;
+    for (int i = 1; i <= iters; i++) {
+        uint32_t magic = 0xFF000000u | (uint32_t)((i * 61u + 29u) & 0xFFu)
+                       | (uint32_t)(((i * 43u + 17u) & 0xFFu) << 8)
+                       | (uint32_t)(((i * 83u + 7u) & 0xFFu) << 16);
+        D3D11_MAPPED_SUBRESOURCE m = {0};
+        if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            uint32_t vals[4] = { magic, 0, 0, 0 };
+            memcpy(m.pData, vals, 16);
+            ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)cb, 0);
+        }
+        float clr[4] = { 0, 0, 0, 1 };
+        ID3D11DeviceContext_ClearRenderTargetView(ctx, rtv, clr);
+        ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
+        ID3D11DeviceContext_IASetPrimitiveTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+        ID3D11ShaderResourceView *null_srv = NULL;
+        ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &null_srv);
+        ID3D11DeviceContext_OMSetRenderTargetsAndUnorderedAccessViews(ctx, 1, &rtv, NULL, 1, 1, &uav, NULL);
+        ID3D11DeviceContext_VSSetShader(ctx, pVSW, NULL, 0);
+        ID3D11DeviceContext_PSSetShader(ctx, pPSW, NULL, 0);
+        ID3D11DeviceContext_PSSetConstantBuffers(ctx, 0, 1, &cb);
+        ID3D11DeviceContext_Draw(ctx, 3, 0);
+
+        ID3D11UnorderedAccessView *null_uav = NULL;
+        ID3D11DeviceContext_OMSetRenderTargetsAndUnorderedAccessViews(ctx, 1, &rtv, NULL, 1, 1, &null_uav, NULL);
+        ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &srv);
+        ID3D11DeviceContext_VSSetShader(ctx, pVSR, NULL, 0);
+        ID3D11DeviceContext_PSSetShader(ctx, pPSR, NULL, 0);
+        ID3D11DeviceContext_Draw(ctx, 3, 0);
+
+        ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)st, (ID3D11Resource *)rt);
+        D3D11_MAPPED_SUBRESOURCE mr = {0};
+        if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &mr))) {
+            /* Sample pixel (32, 32) — far from pixel (0, 0) where Draw 1 wrote uavBuf[0]. */
+            const uint8_t *px = (const uint8_t *)mr.pData + 32u * mr.RowPitch + 32u * 4u;
+            uint32_t got = (uint32_t)px[0] | ((uint32_t)px[1] << 8) | ((uint32_t)px[2] << 16) | ((uint32_t)px[3] << 24);
+            ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)st, 0);
+            last_got = got; last_exp = magic;
+            if (got == magic) passed++;
+            else {
+                failed++;
+                if (failed <= 5) fprintf(stderr, "FRAG_FRAG MISMATCH iter=%d exp=0x%08x got=0x%08x\n", i, magic, got);
+            }
+        } else failed++;
+    }
+    printf("KERNEL_RESULT mode=frag_frag_barrier iters=%d passed=%d failed=%d lastExp=0x%08x lastGot=0x%08x\n",
+           iters, passed, failed, last_exp, last_got);
+    fflush(stdout);
+    ID3D11Buffer_Release(cb);
+    ID3D11ShaderResourceView_Release(srv);
+    ID3D11UnorderedAccessView_Release(uav);
+    ID3D11Buffer_Release(buf);
+    ID3D11RenderTargetView_Release(rtv);
+    ID3D11Texture2D_Release(st);
+    ID3D11Texture2D_Release(rt);
+    ID3D11VertexShader_Release(pVSW); ID3D11PixelShader_Release(pPSW);
+    ID3D11VertexShader_Release(pVSR); ID3D11PixelShader_Release(pPSR);
+    return failed == 0 ? 0 : 1;
+}
+
 static int run_msaa_resolve_test(ID3D11Device *dev, ID3D11DeviceContext *ctx, PFN_D3DCompile pCompile, int iters) {
     static const char *kFillHLSL =
         "cbuffer CB : register(b0) { float4 col; };\n"
@@ -607,6 +742,7 @@ int main(int argc, char **argv) {
 
     int rc = 0;
     if (!strcmp(mode, "frag_vs_barrier")) rc = run_barrier_test(dev, ctx, pCompile, iters);
+    else if (!strcmp(mode, "frag_frag_barrier")) rc = run_frag_frag_barrier_test(dev, ctx, pCompile, iters);
     else if (!strcmp(mode, "msaa_resolve")) rc = run_msaa_resolve_test(dev, ctx, pCompile, iters);
     else if (!strcmp(mode, "upload_stress")) rc = run_upload_stress(dev, ctx, frames, warmup, updates, buf_kb);
     else rc = run_draw_stress(sc, dev, ctx, pCompile, frames, warmup, passes, draws, tex, updates, rt_size);

@@ -98,6 +98,7 @@ public:
 
   void addStaticResource(WMT::Resource resource);
   bool ensureResident(Allocation *allocation, WMT::Resource resource);
+  bool ensureResourceResident(uint64_t &token_slot, WMT::Resource resource);
   void flush();
 
   static void scheduleRemove(uint64_t token, WMT::Resource resource);
