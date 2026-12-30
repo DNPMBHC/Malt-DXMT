@@ -71,6 +71,7 @@ CommandQueue::CommandQueue(WMT::Device device) :
   if (residency_mgr_.init(device, commandQueue, 1024)) {
     argument_encoding_ctx.attachResidencySet(&residency_mgr_);
   }
+  argument_encoding_ctx.initM4Backend();
 
   int max_lat_opt = Config::getInstance().getOption<int>("dxmt.maxFrameLatency", 0);
   if (max_lat_opt >= 1 && max_lat_opt <= 8) {
@@ -96,6 +97,7 @@ CommandQueue::~CommandQueue() {
   encodeThread.join();
   ready_for_commit.notify_one();
   finishThread.join();
+  argument_encoding_ctx.shutdownM4Backend();
   residency_mgr_.shutdown();
   if (completion_monitor_) {
     WMTCompletionMonitor_destroy(completion_monitor_);
@@ -174,8 +176,16 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
 
   auto cmdbuf = commandQueue.commandBuffer();
   chunk.attached_cmdbuf = cmdbuf;
-  if (chunk.resource_initializer_event_id) {
-    cmdbuf.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
+  if (argument_encoding_ctx.m4BackendEnabled()) {
+    argument_encoding_ctx.setPendingInitEvent(
+        chunk.resource_initializer_event_id ? initializer.event().handle : NULL_OBJECT_HANDLE,
+        chunk.resource_initializer_event_id
+    );
+  } else {
+    argument_encoding_ctx.setPendingInitEvent(NULL_OBJECT_HANDLE, 0);
+    if (chunk.resource_initializer_event_id) {
+      cmdbuf.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
+    }
   }
   chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
   chunk.mailbox_tickets = this->argument_encoding_ctx.takeMailboxTickets();

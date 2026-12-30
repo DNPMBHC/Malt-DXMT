@@ -88,8 +88,53 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
 };
 
 ArgumentEncodingContext::~ArgumentEncodingContext() {
+  shutdownM4Backend();
   wsi::aligned_free(dummy_cbuffer_host_);
 };
+
+bool
+ArgumentEncodingContext::initM4Backend() {
+  auto m4_env = env::getEnvVar("DXMT_METAL4");
+  if (m4_env.empty() || m4_env == "0")
+    return false;
+  m4_trace_enabled_ = (m4_env == "trace" || trace_enabled_);
+  auto *mgr = residency_mgr_.load(std::memory_order_acquire);
+  obj_handle_t rs_handle = (mgr && mgr->enabled()) ? mgr->handle() : NULL_OBJECT_HANDLE;
+  m4_backend_ = WMT4Backend_create(device_.handle, rs_handle, 4);
+  if (m4_backend_ == NULL_OBJECT_HANDLE) {
+    WARN("DXMT_METAL4 requested but Metal 4 backend unavailable; falling back to Metal 3");
+    return false;
+  }
+  m4_handoff_event_ = device_.newSharedEvent();
+  m4_last_gpu_seq_ = 0;
+  m4_pending_legacy_seq_ = 0;
+  fprintf(stderr, "[dxmt-m4] Metal 4 backend ENABLED (Phase 0 PoC, residencySet=%s)\n",
+          rs_handle ? "attached" : "none");
+  fflush(stderr);
+  return true;
+}
+
+void
+ArgumentEncodingContext::shutdownM4Backend() {
+  if (m4_backend_ != NULL_OBJECT_HANDLE) {
+    struct WMT4BackendInfo info{};
+    WMT4Backend_getInfo(m4_backend_, &info);
+    if (m4_trace_enabled_ || info.submit_count > 0) {
+      fprintf(stderr,
+              "[dxmt-m4] shutdown submits=%llu passes=%llu splits=%llu stateSkip=%llu fallbackRS=%llu maxAllocKB=%llu\n",
+              (unsigned long long)info.submit_count,
+              (unsigned long long)info.pass_count,
+              (unsigned long long)info.split_count,
+              (unsigned long long)info.state_skip_count,
+              (unsigned long long)info.fallback_residency_adds,
+              (unsigned long long)(info.max_allocator_bytes / 1024));
+      fflush(stderr);
+    }
+    WMT4Backend_destroy(m4_backend_);
+    m4_backend_ = NULL_OBJECT_HANDLE;
+  }
+  m4_handoff_event_ = nullptr;
+}
 
 template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Ordinary>(uint32_t slot_mask, uint64_t argument_buffer_offset);
 template void ArgumentEncodingContext::encodeVertexBuffers<PipelineKind::Tessellation>(uint32_t slot_mask, uint64_t argument_buffer_offset);
@@ -1234,14 +1279,51 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   bool chunk_barrier_triggered = false;
   uint64_t chunk_min_enc_id = ~0ull;
   uint64_t chunk_max_enc_id = 0;
+  bool chunk_uses_legacy = false;
+  bool chunk_used_m4 = false;
   auto flush_batch = [&]() {
     if (batch.empty())
       return;
-    cmdbuf.encodeBatch(batch.data(), static_cast<uint32_t>(batch.size()));
+    if (m4_backend_ != NULL_OBJECT_HANDLE && !chunk_uses_legacy) {
+      if (auto *mgr = residency_mgr_.load(std::memory_order_acquire))
+        mgr->flush();
+      struct WMT4EventWait waits[2];
+      uint32_t wait_count = 0;
+      if (pending_init_event_val_ != 0 && pending_init_event_ != NULL_OBJECT_HANDLE) {
+        waits[wait_count++] = {pending_init_event_, pending_init_event_val_};
+        pending_init_event_val_ = 0;
+      }
+      if (m4_pending_legacy_seq_ != 0 && m4_handoff_event_) {
+        waits[wait_count++] = {m4_handoff_event_.handle, m4_pending_legacy_seq_};
+        m4_pending_legacy_seq_ = 0;
+      }
+      uint64_t sig_val = ++m4_last_gpu_seq_;
+      WMT4Backend_submitBatch(
+          m4_backend_, batch.data(), static_cast<uint32_t>(batch.size()),
+          wait_count ? waits : nullptr, wait_count,
+          m4_handoff_event_ ? m4_handoff_event_.handle : NULL_OBJECT_HANDLE,
+          m4_handoff_event_ ? sig_val : 0
+      );
+      chunk_used_m4 = true;
+    } else {
+      cmdbuf.encodeBatch(batch.data(), static_cast<uint32_t>(batch.size()));
+    }
     batch_encode_calls_++;
     batch_encode_passes_ += batch.size();
     batch.clear();
     destroy_deferred();
+  };
+  auto enter_legacy = [&]() {
+    flush_batch();
+    if (m4_backend_ != NULL_OBJECT_HANDLE && !chunk_uses_legacy) {
+      if (pending_init_event_val_ != 0 && pending_init_event_ != NULL_OBJECT_HANDLE) {
+        cmdbuf.encodeWaitForEvent(queue_.initializer.event(), pending_init_event_val_);
+        pending_init_event_val_ = 0;
+      }
+      if (chunk_used_m4 && m4_handoff_event_)
+        cmdbuf.encodeWaitForEvent(m4_handoff_event_, m4_last_gpu_seq_);
+      chunk_uses_legacy = true;
+    }
   };
 
   while (encoder_index) {
@@ -1255,8 +1337,12 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         uint64_t next_max = std::max(chunk_max_enc_id, current->id);
         if ((next_max - next_min) >= (kParityLane - 32)) {
           // Guard against intra-command-buffer fence_pool_ wraparound when > ~240 render passes occur.
-          flush_batch();
-          barrierOnQueue(cmdbuf);
+          if (m4_backend_ != NULL_OBJECT_HANDLE && !chunk_uses_legacy) {
+            flush_batch();
+          } else {
+            flush_batch();
+            barrierOnQueue(cmdbuf);
+          }
           pending_ts_wait = {};
           wait_ts_fence = false;
           active_chunk_fences = {};
@@ -1382,7 +1468,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         }
         break;
       }
-      flush_batch();
+      enter_legacy();
       auto gpu_buffer_ = data->allocated_argbuf;
       WMTRenderPassInfo marshal_rp_info;
       if (needs_split) {
@@ -1551,7 +1637,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         deferred_destroy.push_back(data);
         break;
       }
-      flush_batch();
+      enter_legacy();
       auto encoder = cmdbuf.computeCommandEncoder(true);
       if (wait_ts_fence && timestamp_fence_)
         encoder.waitForFence(timestamp_fence_);
@@ -1590,7 +1676,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         deferred_destroy.push_back(data);
         break;
       }
-      flush_batch();
+      enter_legacy();
       auto encoder = cmdbuf.blitCommandEncoder();
       if (wait_ts_fence && timestamp_fence_)
         encoder.waitForFence(timestamp_fence_);
@@ -1602,7 +1688,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       break;
     }
     case EncoderType::Present: {
-      flush_batch();
+      enter_legacy();
       auto data = static_cast<PresentData *>(current);
       active_chunk_fences.merge(data->fence_update);
       pending_ts_wait.merge(data->fence_update);
@@ -1691,7 +1777,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           deferred_destroy.push_back(data);
           break;
         }
-        flush_batch();
+        enter_legacy();
         auto encoder = cmdbuf.renderCommandEncoder(info);
         encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
         if (wait_ts_fence && timestamp_fence_)
@@ -1734,7 +1820,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           deferred_destroy.push_back(data);
           break;
         }
-        flush_batch();
+        enter_legacy();
         auto encoder = cmdbuf.renderCommandEncoder(info);
         encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
         if (wait_ts_fence && timestamp_fence_)
@@ -1747,7 +1833,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       break;
     }
     case EncoderType::SpatialUpscale: {
-      flush_batch();
+      enter_legacy();
       auto data = static_cast<SpatialUpscaleData *>(current);
 
       WMT::Texture direct_mailbox_tex{NULL_OBJECT_HANDLE};
@@ -1817,8 +1903,12 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::SignalEvent: {
       auto data = static_cast<SignalEventData *>(current);
       if (wait_ts_fence) {
-        flush_batch();
-        barrierOnQueue(cmdbuf);
+        if (m4_backend_ != NULL_OBJECT_HANDLE && !chunk_uses_legacy) {
+          flush_batch();
+        } else {
+          enter_legacy();
+          barrierOnQueue(cmdbuf);
+        }
         pending_ts_wait = {};
         wait_ts_fence = false;
         active_chunk_fences = {};
@@ -1834,7 +1924,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         deferred_destroy.push_back(data);
         break;
       }
-      flush_batch();
+      enter_legacy();
       cmdbuf.encodeSignalEvent(data->event, data->value);
       data->~SignalEventData();
       break;
@@ -1842,8 +1932,12 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::WaitForEvent: {
       auto data = static_cast<WaitForEventData *>(current);
       if (wait_ts_fence) {
-        flush_batch();
-        barrierOnQueue(cmdbuf);
+        if (m4_backend_ != NULL_OBJECT_HANDLE && !chunk_uses_legacy) {
+          flush_batch();
+        } else {
+          enter_legacy();
+          barrierOnQueue(cmdbuf);
+        }
         pending_ts_wait = {};
         wait_ts_fence = false;
         active_chunk_fences = {};
@@ -1859,13 +1953,13 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         deferred_destroy.push_back(data);
         break;
       }
-      flush_batch();
+      enter_legacy();
       cmdbuf.encodeWaitForEvent(data->event, data->value);
       data->~WaitForEventData();
       break;
     }
     case EncoderType::TemporalUpscale: {
-      flush_batch();
+      enter_legacy();
       auto data = static_cast<TemporalUpscaleData *>(current);
 
       auto begin_scaler = cmdbuf.blitCommandEncoder();
@@ -1894,7 +1988,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::SampleTimestamp: {
       auto data = static_cast<SampleTimestampData *>(current);
       if (auto readback = readbacks.timestamp.get(); readback->sampleBuffer()) {
-        flush_batch();
+        enter_legacy();
 
         WMTSampleBufferAttachmentInfo sample_buffer_info{};
         sample_buffer_info.sample_buffer = readback->sampleBuffer();
@@ -1938,7 +2032,33 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   encoder_last = &encoder_head;
   encoder_count_ = 0;
 
+  if (m4_backend_ != NULL_OBJECT_HANDLE) {
+    if (pending_init_event_val_ != 0 && pending_init_event_ != NULL_OBJECT_HANDLE) {
+      cmdbuf.encodeWaitForEvent(queue_.initializer.event(), pending_init_event_val_);
+      pending_init_event_val_ = 0;
+    }
+    if (chunk_used_m4 && !chunk_uses_legacy && m4_handoff_event_) {
+      cmdbuf.encodeWaitForEvent(m4_handoff_event_, m4_last_gpu_seq_);
+    } else if (chunk_uses_legacy && m4_handoff_event_) {
+      cmdbuf.encodeSignalEvent(m4_handoff_event_, ++m4_last_gpu_seq_);
+      m4_pending_legacy_seq_ = m4_last_gpu_seq_;
+    }
+  }
   cmdbuf.encodeSignalEvent(queue_.event, event_seq_id);
+  if (m4_backend_ != NULL_OBJECT_HANDLE && m4_trace_enabled_ &&
+      (batch_encode_calls_ == 1 || (batch_encode_calls_ % 120) == 0)) {
+    struct WMT4BackendInfo info{};
+    WMT4Backend_getInfo(m4_backend_, &info);
+    fprintf(stderr,
+            "[dxmt-m4] submits=%llu passes=%llu splits=%llu stateSkip=%llu fallbackRS=%llu maxAllocKB=%llu\n",
+            (unsigned long long)info.submit_count,
+            (unsigned long long)info.pass_count,
+            (unsigned long long)info.split_count,
+            (unsigned long long)info.state_skip_count,
+            (unsigned long long)info.fallback_residency_adds,
+            (unsigned long long)(info.max_allocator_bytes / 1024));
+    fflush(stderr);
+  }
   if (trace_enabled_ && (batch_encode_calls_ == 1 || (batch_encode_calls_ % 120) == 0) && batch_encode_calls_ > 0) {
     fprintf(stderr, "[dxmt-batch] calls=%llu passes=%llu splits=%llu\n",
             (unsigned long long)batch_encode_calls_,

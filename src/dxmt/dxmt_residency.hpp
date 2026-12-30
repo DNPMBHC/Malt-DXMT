@@ -95,6 +95,7 @@ public:
 
   bool enabled() const noexcept { return token_ != 0 && alive_.load(std::memory_order_acquire); }
   uint64_t token() const noexcept { return token_; }
+  obj_handle_t handle() const noexcept { return handle_; }
 
   void addStaticResource(WMT::Resource resource);
   bool ensureResident(Allocation *allocation, WMT::Resource resource);

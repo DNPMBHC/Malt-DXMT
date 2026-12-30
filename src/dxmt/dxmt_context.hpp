@@ -559,6 +559,13 @@ public:
         mgr->addStaticResource(timestamp_dummy_buf_);
     }
   }
+  bool initM4Backend();
+  void shutdownM4Backend();
+  bool m4BackendEnabled() const noexcept { return m4_backend_ != NULL_OBJECT_HANDLE; }
+  void setPendingInitEvent(obj_handle_t ev, uint64_t val) noexcept {
+    pending_init_event_ = ev;
+    pending_init_event_val_ = val;
+  }
 
   template <PipelineStage stage, PipelineKind kind>
   void
@@ -951,6 +958,13 @@ private:
   uint64_t batch_encode_passes_ = 0;
   bool batch_encode_enabled_ = true;
   bool trace_enabled_ = false;
+  obj_handle_t m4_backend_ = NULL_OBJECT_HANDLE;
+  WMT::Reference<WMT::SharedEvent> m4_handoff_event_;
+  uint64_t m4_last_gpu_seq_ = 0;
+  uint64_t m4_pending_legacy_seq_ = 0;
+  obj_handle_t pending_init_event_ = NULL_OBJECT_HANDLE;
+  uint64_t pending_init_event_val_ = 0;
+  bool m4_trace_enabled_ = false;
   FenceLocalityCheck fence_locality_;
 
   uint64_t seq_id_;

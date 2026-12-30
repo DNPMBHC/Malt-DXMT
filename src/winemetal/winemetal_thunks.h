@@ -469,6 +469,31 @@ struct unixcall_cmdbuf_encode_batch {
   uint32_t reserved;
 };
 
+struct unixcall_wmt4_create {
+  obj_handle_t device;
+  obj_handle_t residency_set;
+  uint32_t max_inflight;
+  uint32_t reserved;
+  obj_handle_t ret;
+};
+
+struct unixcall_wmt4_submit_batch {
+  obj_handle_t backend;
+  struct WMTMemoryPointer passes;
+  uint32_t pass_count;
+  uint32_t wait_count;
+  struct WMTMemoryPointer waits;
+  obj_handle_t signal_event;
+  uint64_t signal_value;
+  uint32_t ret_status;
+  uint32_t reserved;
+};
+
+struct unixcall_wmt4_get_info {
+  obj_handle_t backend;
+  struct WMTMemoryPointer info;
+};
+
 #pragma pack(pop)
 
 #endif

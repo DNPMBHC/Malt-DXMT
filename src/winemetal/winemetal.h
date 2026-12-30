@@ -2251,4 +2251,31 @@ WINEMETAL_API void MTLCommandBuffer_encodeBatch(
     obj_handle_t cmdbuf, const struct WMTBatchPassDesc *passes, uint32_t pass_count
 );
 
+struct WMT4BackendInfo {
+  uint32_t supported;
+  uint32_t active;
+  uint64_t submit_count;
+  uint64_t pass_count;
+  uint64_t split_count;
+  uint64_t state_skip_count;
+  uint64_t fallback_residency_adds;
+  uint64_t max_allocator_bytes;
+};
+
+struct WMT4EventWait {
+  obj_handle_t event;
+  uint64_t value;
+};
+
+WINEMETAL_API obj_handle_t WMT4Backend_create(
+    obj_handle_t device, obj_handle_t residency_set, uint32_t max_inflight
+);
+WINEMETAL_API void WMT4Backend_destroy(obj_handle_t backend);
+WINEMETAL_API uint32_t WMT4Backend_submitBatch(
+    obj_handle_t backend, const struct WMTBatchPassDesc *passes, uint32_t pass_count,
+    const struct WMT4EventWait *waits, uint32_t wait_count,
+    obj_handle_t signal_event, uint64_t signal_value
+);
+WINEMETAL_API void WMT4Backend_getInfo(obj_handle_t backend, struct WMT4BackendInfo *info);
+
 #endif

@@ -1431,3 +1431,50 @@ MTLCommandBuffer_encodeBatch(
   params.reserved = 0;
   UNIX_CALL(155, &params);
 }
+
+WINEMETAL_API obj_handle_t
+WMT4Backend_create(obj_handle_t device, obj_handle_t residency_set, uint32_t max_inflight) {
+  struct unixcall_wmt4_create params;
+  params.device = device;
+  params.residency_set = residency_set;
+  params.max_inflight = max_inflight;
+  params.reserved = 0;
+  params.ret = 0;
+  UNIX_CALL(156, &params);
+  return params.ret;
+}
+
+WINEMETAL_API void
+WMT4Backend_destroy(obj_handle_t backend) {
+  struct unixcall_generic_obj_noret obj;
+  obj.handle = backend;
+  UNIX_CALL(157, &obj);
+}
+
+WINEMETAL_API uint32_t
+WMT4Backend_submitBatch(
+    obj_handle_t backend, const struct WMTBatchPassDesc *passes, uint32_t pass_count,
+    const struct WMT4EventWait *waits, uint32_t wait_count,
+    obj_handle_t signal_event, uint64_t signal_value
+) {
+  struct unixcall_wmt4_submit_batch params;
+  params.backend = backend;
+  WMT_MEMPTR_SET(params.passes, (void *)passes);
+  params.pass_count = pass_count;
+  params.wait_count = wait_count;
+  WMT_MEMPTR_SET(params.waits, (void *)waits);
+  params.signal_event = signal_event;
+  params.signal_value = signal_value;
+  params.ret_status = 0;
+  params.reserved = 0;
+  UNIX_CALL(158, &params);
+  return params.ret_status;
+}
+
+WINEMETAL_API void
+WMT4Backend_getInfo(obj_handle_t backend, struct WMT4BackendInfo *info) {
+  struct unixcall_wmt4_get_info params;
+  params.backend = backend;
+  WMT_MEMPTR_SET(params.info, info);
+  UNIX_CALL(159, &params);
+}
