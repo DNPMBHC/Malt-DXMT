@@ -82,6 +82,7 @@ public:
       WMT::Texture &out_texture, MailboxTicket &out_ticket
   );
   void ensureMailboxSlotResident(int slot, ResidencySetManager *mgr);
+  void ensureGammaLutResident(ResidencySetManager *mgr);
   bool tryEnqueueZeroCopyMailbox(
       WMT::Texture backbuffer, bool allow_mailbox,
       Rc<TextureAllocation> &backbuffer_alloc, MailboxTicket &out_ticket
@@ -176,6 +177,7 @@ private:
   uint64_t gamma_version_ = 0;
   std::array<float, DXMT_GAMMA_CP_COUNT * 4> gamma_lut_rgba_;
   WMT::Reference<WMT::Texture> gamma_lut_texture_;
+  std::atomic<uint64_t> gamma_lut_resident_token_{0};
   WMT::Reference<WMT::RenderPipelineState> present_blit_;
   WMT::Reference<WMT::RenderPipelineState> present_scale_;
   std::atomic_flag pso_valid = 0;

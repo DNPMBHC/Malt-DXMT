@@ -5747,6 +5747,8 @@ struct wmt4_backend {
   id<MTLResidencySet> external_rs;
   id<MTLResidencySet> fallback_rs;
   int fallback_rs_dirty;
+  id<MTLResidencySet> temp_rs;
+  int temp_rs_dirty;
   struct wmt4_rs_table rs_seen;
   uint32_t slot_count;
   struct wmt4_slot slots[WMT4_MAX_SLOTS];
@@ -5874,15 +5876,7 @@ wmt4_rs_ensure(struct wmt4_backend *b, id<MTLResource> res) {
           pos = (pos + 1) & nmask;
         nk[pos] = b->rs_seen.keys[i];
       }
-      uint64_t gcnt = atomic_load_explicit(&b->gpu_commit_count, memory_order_relaxed);
-    uint64_t gns = atomic_load_explicit(&b->gpu_ns_total, memory_order_relaxed);
-    if (b->trace || gcnt > 0) {
-      fprintf(stderr, "[dxmt-m4-gpu] commits=%llu avgGpuCommitMs=%.3f parallelPasses=%llu\n",
-              (unsigned long long)gcnt, gcnt ? (double)gns / (double)gcnt / 1e6 : 0.0,
-              (unsigned long long)b->parallel_pass_count);
-      fflush(stderr);
-    }
-    free(b->rs_seen.keys);
+      free(b->rs_seen.keys);
       b->rs_seen.keys = nk;
       b->rs_seen.cap = new_cap;
     }
@@ -5915,7 +5909,12 @@ wmt4_rs_ensure(struct wmt4_backend *b, id<MTLResource> res) {
 
 API_AVAILABLE(macos(26.0))
 static void
-wmt4_slot_clear_temps(struct wmt4_slot *slot) {
+wmt4_slot_clear_temps(struct wmt4_backend *b, struct wmt4_slot *slot) {
+  if (b && b->temp_rs && slot->temp_bufs.count > 0) {
+    for (uint32_t i = 0; i < slot->temp_bufs.count; i++)
+      [b->temp_rs removeAllocation:slot->temp_bufs.items[i]];
+    b->temp_rs_dirty = 1;
+  }
   for (uint32_t i = 0; i < slot->temp_bufs.count; i++)
     [slot->temp_bufs.items[i] release];
   slot->temp_bufs.count = 0;
@@ -5937,7 +5936,20 @@ wmt4_alloc_inline_bytes(struct wmt4_backend *b, struct wmt4_slot *slot, const vo
   id<MTLBuffer> tmp = [b->device newBufferWithBytes:src length:len options:MTLResourceStorageModeShared];
   if (!tmp)
     return 0;
-  wmt4_rs_ensure(b, tmp);
+  if (!b->temp_rs) {
+    MTLResidencySetDescriptor *rsd = [[MTLResidencySetDescriptor alloc] init];
+    rsd.label = @"MaltDXMT4TempRS";
+    rsd.initialCapacity = 32;
+    NSError *err = nil;
+    b->temp_rs = [b->device newResidencySetWithDescriptor:rsd error:&err];
+    [rsd release];
+    if (b->temp_rs)
+      [b->queue addResidencySet:b->temp_rs];
+  }
+  if (b->temp_rs) {
+    [b->temp_rs addAllocation:tmp];
+    b->temp_rs_dirty = 1;
+  }
   if (slot->temp_bufs.count >= slot->temp_bufs.cap) {
     uint32_t ncap = slot->temp_bufs.cap ? slot->temp_bufs.cap * 2 : 8;
     id<MTLBuffer> *ni = realloc(slot->temp_bufs.items, ncap * sizeof(id<MTLBuffer>));
@@ -6770,10 +6782,15 @@ wmt4_encode_render_commands(
 static void
 wmt4_encode_compute_commands(
     struct wmt4_backend *b, struct wmt4_slot *slot,
-    id<MTL4ComputeCommandEncoder> enc, const struct wmtcmd_base *next
+    id<MTL4ComputeCommandEncoder> enc, const struct wmtcmd_base *next,
+    uint64_t argbuf_ga
 ) {
   MTLSize tg = {0, 0, 0};
   uint64_t cbuf_base[31] = {0};
+  if (argbuf_ga) {
+    cbuf_base[SM50_BINDING_INDEX_CONSTANT_BUFFER] = argbuf_ga;
+    cbuf_base[SM50_BINDING_INDEX_ARGUMENT_TABLE] = argbuf_ga;
+  }
   int dirty = 0;
   while (next) {
     switch ((enum WMTComputeCommandType)next->type) {
@@ -7027,11 +7044,11 @@ wmt4_ensure_worker(struct wmt4_backend *b, struct wmt4_slot *parent, uint32_t wi
 
 API_AVAILABLE(macos(26.0))
 static void
-wmt4_free_workers(struct wmt4_slot *slot) {
+wmt4_free_workers(struct wmt4_backend *b, struct wmt4_slot *slot) {
   for (uint32_t w = 0; w < WMT4_MAX_WORKERS; w++) {
     struct wmt4_slot *wk = slot->workers[w];
     if (!wk) continue;
-    wmt4_slot_clear_temps(wk);
+    wmt4_slot_clear_temps(b, wk);
     free(wk->temp_bufs.items);
     [wk->rpd_local release];
     [wk->fs_table release];
@@ -7050,7 +7067,7 @@ wmt4_reset_worker_allocators(struct wmt4_backend *b, struct wmt4_slot *slot) {
   for (uint32_t w = 0; w < slot->workers_init; w++) {
     struct wmt4_slot *wk = slot->workers[w];
     if (!wk) continue;
-    wmt4_slot_clear_temps(wk);
+    wmt4_slot_clear_temps(b, wk);
     uint64_t sz = [wk->allocator allocatedSize];
     if (sz > b->max_alloc_bytes) b->max_alloc_bytes = sz;
     if (__builtin_expect(sz > WMT4_ALLOC_HIGH_WATER, 0)) {
@@ -7354,7 +7371,7 @@ _WMT4Backend_destroy(void *obj) {
         dispatch_semaphore_wait(b->slots[i].sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
         dispatch_release(b->slots[i].sem);
       }
-      wmt4_slot_clear_temps(&b->slots[i]);
+      wmt4_slot_clear_temps(b, &b->slots[i]);
       free(b->slots[i].temp_bufs.items);
       if (b->slots[i].inline_buf && b->external_rs)
         [b->external_rs removeAllocation:b->slots[i].inline_buf];
@@ -7365,7 +7382,7 @@ _WMT4Backend_destroy(void *obj) {
       [b->slots[i].fs_table release];
       [b->slots[i].vs_table release];
       [b->slots[i].cmdbuf release];
-      wmt4_free_workers(&b->slots[i]);
+      wmt4_free_workers(b, &b->slots[i]);
       [b->slots[i].rpd_local release];
       [b->slots[i].allocator release];
     }
@@ -7378,6 +7395,10 @@ _WMT4Backend_destroy(void *obj) {
       fflush(stderr);
     }
     free(b->rs_seen.keys);
+    if (b->temp_rs) {
+      [b->queue removeResidencySet:b->temp_rs];
+      [b->temp_rs release];
+    }
     if (b->fallback_rs) {
       [b->queue removeResidencySet:b->fallback_rs];
       [b->fallback_rs release];
@@ -7416,7 +7437,7 @@ wmt4_submit_batch_core(
       uint32_t si = (uint32_t)(b->submit_count % b->slot_count);
       struct wmt4_slot *slot = &b->slots[si];
       dispatch_semaphore_wait(slot->sem, DISPATCH_TIME_FOREVER);
-      wmt4_slot_clear_temps(slot);
+      wmt4_slot_clear_temps(b, slot);
       uint64_t alloc_sz = [slot->allocator allocatedSize];
       if (alloc_sz > b->max_alloc_bytes)
         b->max_alloc_bytes = alloc_sz;
@@ -7453,7 +7474,8 @@ wmt4_submit_batch_core(
           const struct WMTRenderPassInfo *rinfo = WMT_HOSTPTR(p->render_pass_info.ptr);
           if (!rinfo) break;
           for (unsigned c = 0; c < 8; c++) {
-            if (rinfo->colors[c].texture) wmt4_rs_ensure(b, (id<MTLTexture>)rinfo->colors[c].texture);
+            if (rinfo->colors[c].texture && !(c == 0 && (p->flags & WMTBatchFlagDstNoResidency)))
+              wmt4_rs_ensure(b, (id<MTLTexture>)rinfo->colors[c].texture);
             if (rinfo->colors[c].resolve_texture) wmt4_rs_ensure(b, (id<MTLTexture>)rinfo->colors[c].resolve_texture);
           }
           if (rinfo->depth.texture) wmt4_rs_ensure(b, (id<MTLTexture>)rinfo->depth.texture);
@@ -7660,16 +7682,17 @@ wmt4_submit_batch_core(
               [open_ce waitForFence:(id<MTLFence>)w_pre[f] beforeEncoderStages:MTLStageDispatch];
           }
           open_ce_is_compute = 1;
+          uint64_t cs_argbuf_ga = 0;
           if (p->argbuf) {
             id<MTLBuffer> ab = (id<MTLBuffer>)p->argbuf;
             wmt4_rs_ensure(b, ab);
-            uint64_t ga = ab.gpuAddress;
-            [slot->cs_table setAddress:ga atIndex:SM50_BINDING_INDEX_CONSTANT_BUFFER];
-            [slot->cs_table setAddress:ga atIndex:SM50_BINDING_INDEX_ARGUMENT_TABLE];
+            cs_argbuf_ga = ab.gpuAddress;
+            [slot->cs_table setAddress:cs_argbuf_ga atIndex:SM50_BINDING_INDEX_CONSTANT_BUFFER];
+            [slot->cs_table setAddress:cs_argbuf_ga atIndex:SM50_BINDING_INDEX_ARGUMENT_TABLE];
             [open_ce setArgumentTable:slot->cs_table];
           }
           if (cmd_head)
-            wmt4_encode_compute_commands(b, slot, open_ce, cmd_head);
+            wmt4_encode_compute_commands(b, slot, open_ce, cmd_head, cs_argbuf_ga);
           if (has_uf) {
             for (uint32_t f = 0; f < p->update_fences_pre_count; f++)
               [open_ce updateFence:(id<MTLFence>)u_pre[f] afterEncoderStages:MTLStageDispatch];
@@ -7769,6 +7792,10 @@ wmt4_submit_batch_core(
       if (open_ce) { [open_ce endEncoding]; open_ce = nil; }
       [slot->cmdbuf endCommandBuffer];
 
+      if (b->temp_rs_dirty && b->temp_rs) {
+        [b->temp_rs commit];
+        b->temp_rs_dirty = 0;
+      }
       if (b->fallback_rs_dirty && b->fallback_rs) {
         [b->fallback_rs commit];
         b->fallback_rs_dirty = 0;

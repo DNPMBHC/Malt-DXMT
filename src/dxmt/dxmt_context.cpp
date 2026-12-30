@@ -1354,6 +1354,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer &cmdbuf, uint64_t seqI
     currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
     if (!ok)
       return false;
+    presenter->ensureGammaLutResident(residency_mgr_.load(std::memory_order_acquire));
     active_chunk_fences.merge(u_fences);
     pending_ts_wait.merge(u_fences);
     f_w_pre.clear(); f_w_frag.clear(); f_u_pre.clear(); f_u_frag.clear();
@@ -1404,6 +1405,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer &cmdbuf, uint64_t seqI
       *c_draw = {}; c_draw->type = WMTRenderCommandDraw; c_draw->primitive_type = WMTPrimitiveTypeTriangle; c_draw->vertex_start = 0; c_draw->vertex_count = 3; c_draw->instance_count = 1; c_draw->base_instance = 0; c_draw->next.set(nullptr);
       WMTBatchPassDesc bp{};
       bp.type = WMTBatchPassRender;
+      bp.flags = WMTBatchFlagDstNoResidency;
       bp.render_pass_info.set(rp_storage);
       bp.cmd_head.set(c_tex0);
       alloc_fences(f_w_frag, bp.wait_fences_frag, bp.wait_fences_frag_count);

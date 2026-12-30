@@ -933,6 +933,13 @@ Presenter::ensureMailboxSlotResident(int slot, ResidencySetManager *mgr) {
   mgr->ensureResourceResident(mailbox_resident_tokens_[slot], mailbox_textures_[slot]);
 }
 
+void
+Presenter::ensureGammaLutResident(ResidencySetManager *mgr) {
+  if (!mgr || !mgr->enabled() || !gamma_lut_texture_)
+    return;
+  mgr->ensureResourceResident(gamma_lut_resident_token_, gamma_lut_texture_);
+}
+
 bool
 Presenter::tryAcquireMailboxFastCopy(
     WMT::Texture backbuffer, bool allow_mailbox,
