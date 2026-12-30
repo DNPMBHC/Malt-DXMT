@@ -6529,6 +6529,186 @@ wmt4_encode_render_commands_range(
                         threadsPerMeshThreadgroup:MTLSizeMake(body->mesh_threadgroup_size.width, body->mesh_threadgroup_size.height, body->mesh_threadgroup_size.depth)];
       break;
     }
+    case WMTRenderCommandDXMTGeometryDraw: {
+      struct wmtcmd_render_dxmt_geometry_draw *body = (struct wmtcmd_render_dxmt_geometry_draw *)next;
+      uint64_t base = s->obuf_base[SM50_BINDING_INDEX_DRAW_ARGUMENTS];
+      s->ooff[SM50_BINDING_INDEX_DRAW_ARGUMENTS] = body->draw_arguments_offset;
+      wmt4_table_set_addr(b, slot->obj_table, (base ? base + body->draw_arguments_offset : 0), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+      s->dirty_stages |= MTLRenderStageObject;
+      wmt4_flush_render_tables(b, slot, enc, s);
+      [enc drawMeshThreadgroups:MTLSizeMake(body->warp_count, body->instance_count, 1)
+          threadsPerObjectThreadgroup:MTLSizeMake(body->vertex_per_warp, 1, 1)
+            threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
+      break;
+    }
+    case WMTRenderCommandDXMTGeometryDrawIndexed: {
+      struct wmtcmd_render_dxmt_geometry_draw_indexed *body = (struct wmtcmd_render_dxmt_geometry_draw_indexed *)next;
+      id<MTLBuffer> ib = (id<MTLBuffer>)body->index_buffer;
+      if (ib) wmt4_rs_ensure(b, ib);
+      uint64_t ib_base = ib ? ib.gpuAddress : 0;
+      s->obuf_mask |= (1u << SM50_BINDING_INDEX_INDEX_BUFFER);
+      s->obuf_base[SM50_BINDING_INDEX_INDEX_BUFFER] = ib_base;
+      s->ooff[SM50_BINDING_INDEX_INDEX_BUFFER] = body->index_buffer_offset;
+      wmt4_table_set_addr(b, slot->obj_table, (ib_base ? ib_base + body->index_buffer_offset : 0), SM50_BINDING_INDEX_INDEX_BUFFER);
+      uint64_t da_base = s->obuf_base[SM50_BINDING_INDEX_DRAW_ARGUMENTS];
+      s->ooff[SM50_BINDING_INDEX_DRAW_ARGUMENTS] = body->draw_arguments_offset;
+      wmt4_table_set_addr(b, slot->obj_table, (da_base ? da_base + body->draw_arguments_offset : 0), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+      s->dirty_stages |= MTLRenderStageObject;
+      wmt4_flush_render_tables(b, slot, enc, s);
+      [enc drawMeshThreadgroups:MTLSizeMake(body->warp_count, body->instance_count, 1)
+          threadsPerObjectThreadgroup:MTLSizeMake(body->vertex_per_warp, 1, 1)
+            threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
+      break;
+    }
+    case WMTRenderCommandDXMTGeometryDrawIndirect: {
+      struct wmtcmd_render_dxmt_geometry_draw_indirect *body = (struct wmtcmd_render_dxmt_geometry_draw_indirect *)next;
+      id<MTLBuffer> ia = (id<MTLBuffer>)body->indirect_args_buffer;
+      id<MTLBuffer> da = (id<MTLBuffer>)body->dispatch_args_buffer;
+      id<MTLBuffer> imm = (id<MTLBuffer>)body->imm_draw_arguments;
+      if (ia) wmt4_rs_ensure(b, ia);
+      if (da) wmt4_rs_ensure(b, da);
+      if (imm) wmt4_rs_ensure(b, imm);
+      uint64_t ia_base = ia ? ia.gpuAddress : 0;
+      s->obuf_mask |= (1u << SM50_BINDING_INDEX_INDIRECT_ARGUMENTS);
+      s->obuf_base[SM50_BINDING_INDEX_INDIRECT_ARGUMENTS] = ia_base;
+      s->ooff[SM50_BINDING_INDEX_INDIRECT_ARGUMENTS] = body->indirect_args_offset;
+      wmt4_table_set_addr(b, slot->obj_table, (ia_base ? ia_base + body->indirect_args_offset : 0), SM50_BINDING_INDEX_INDIRECT_ARGUMENTS);
+      s->dirty_stages |= MTLRenderStageObject;
+      wmt4_flush_render_tables(b, slot, enc, s);
+      [enc drawMeshThreadgroupsWithIndirectBuffer:(da ? da.gpuAddress + body->dispatch_args_offset : 0)
+                      threadsPerObjectThreadgroup:MTLSizeMake(body->vertex_per_warp, 1, 1)
+                        threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
+      uint64_t imm_base = imm ? imm.gpuAddress : 0;
+      s->obuf_mask |= (1u << SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+      s->obuf_base[SM50_BINDING_INDEX_DRAW_ARGUMENTS] = imm_base;
+      s->ooff[SM50_BINDING_INDEX_DRAW_ARGUMENTS] = 0;
+      wmt4_table_set_addr(b, slot->obj_table, imm_base, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+      s->dirty_stages |= MTLRenderStageObject;
+      break;
+    }
+    case WMTRenderCommandDXMTGeometryDrawIndexedIndirect: {
+      struct wmtcmd_render_dxmt_geometry_draw_indexed_indirect *body = (struct wmtcmd_render_dxmt_geometry_draw_indexed_indirect *)next;
+      id<MTLBuffer> ib = (id<MTLBuffer>)body->index_buffer;
+      id<MTLBuffer> ia = (id<MTLBuffer>)body->indirect_args_buffer;
+      id<MTLBuffer> da = (id<MTLBuffer>)body->dispatch_args_buffer;
+      id<MTLBuffer> imm = (id<MTLBuffer>)body->imm_draw_arguments;
+      if (ib) wmt4_rs_ensure(b, ib);
+      if (ia) wmt4_rs_ensure(b, ia);
+      if (da) wmt4_rs_ensure(b, da);
+      if (imm) wmt4_rs_ensure(b, imm);
+      uint64_t ib_base = ib ? ib.gpuAddress : 0;
+      s->obuf_mask |= (1u << SM50_BINDING_INDEX_INDEX_BUFFER);
+      s->obuf_base[SM50_BINDING_INDEX_INDEX_BUFFER] = ib_base;
+      s->ooff[SM50_BINDING_INDEX_INDEX_BUFFER] = body->index_buffer_offset;
+      wmt4_table_set_addr(b, slot->obj_table, (ib_base ? ib_base + body->index_buffer_offset : 0), SM50_BINDING_INDEX_INDEX_BUFFER);
+      uint64_t ia_base = ia ? ia.gpuAddress : 0;
+      s->obuf_mask |= (1u << SM50_BINDING_INDEX_INDIRECT_ARGUMENTS);
+      s->obuf_base[SM50_BINDING_INDEX_INDIRECT_ARGUMENTS] = ia_base;
+      s->ooff[SM50_BINDING_INDEX_INDIRECT_ARGUMENTS] = body->indirect_args_offset;
+      wmt4_table_set_addr(b, slot->obj_table, (ia_base ? ia_base + body->indirect_args_offset : 0), SM50_BINDING_INDEX_INDIRECT_ARGUMENTS);
+      s->dirty_stages |= MTLRenderStageObject;
+      wmt4_flush_render_tables(b, slot, enc, s);
+      [enc drawMeshThreadgroupsWithIndirectBuffer:(da ? da.gpuAddress + body->dispatch_args_offset : 0)
+                      threadsPerObjectThreadgroup:MTLSizeMake(body->vertex_per_warp, 1, 1)
+                        threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
+      uint64_t imm_base = imm ? imm.gpuAddress : 0;
+      s->obuf_mask |= (1u << SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+      s->obuf_base[SM50_BINDING_INDEX_DRAW_ARGUMENTS] = imm_base;
+      s->ooff[SM50_BINDING_INDEX_DRAW_ARGUMENTS] = 0;
+      wmt4_table_set_addr(b, slot->obj_table, imm_base, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+      s->dirty_stages |= MTLRenderStageObject;
+      break;
+    }
+    case WMTRenderCommandDXMTTessellationMeshDraw: {
+      struct wmtcmd_render_dxmt_tessellation_mesh_draw *body = (struct wmtcmd_render_dxmt_tessellation_mesh_draw *)next;
+      uint64_t da_base = s->obuf_base[SM50_BINDING_INDEX_DRAW_ARGUMENTS];
+      s->ooff[SM50_BINDING_INDEX_DRAW_ARGUMENTS] = body->draw_arguments_offset;
+      wmt4_table_set_addr(b, slot->obj_table, (da_base ? da_base + body->draw_arguments_offset : 0), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+      s->dirty_stages |= MTLRenderStageObject;
+      wmt4_flush_render_tables(b, slot, enc, s);
+      [enc drawMeshThreadgroups:MTLSizeMake(body->patch_per_mesh_instance, body->instance_count, 1)
+          threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
+            threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
+      break;
+    }
+    case WMTRenderCommandDXMTTessellationMeshDrawIndexed: {
+      struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed *body = (struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed *)next;
+      id<MTLBuffer> ib = (id<MTLBuffer>)body->index_buffer;
+      if (ib) wmt4_rs_ensure(b, ib);
+      uint64_t ib_base = ib ? ib.gpuAddress : 0;
+      s->obuf_mask |= (1u << SM50_BINDING_INDEX_INDEX_BUFFER);
+      s->obuf_base[SM50_BINDING_INDEX_INDEX_BUFFER] = ib_base;
+      s->ooff[SM50_BINDING_INDEX_INDEX_BUFFER] = body->index_buffer_offset;
+      wmt4_table_set_addr(b, slot->obj_table, (ib_base ? ib_base + body->index_buffer_offset : 0), SM50_BINDING_INDEX_INDEX_BUFFER);
+      uint64_t da_base = s->obuf_base[SM50_BINDING_INDEX_DRAW_ARGUMENTS];
+      s->ooff[SM50_BINDING_INDEX_DRAW_ARGUMENTS] = body->draw_arguments_offset;
+      wmt4_table_set_addr(b, slot->obj_table, (da_base ? da_base + body->draw_arguments_offset : 0), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+      s->dirty_stages |= MTLRenderStageObject;
+      wmt4_flush_render_tables(b, slot, enc, s);
+      [enc drawMeshThreadgroups:MTLSizeMake(body->patch_per_mesh_instance, body->instance_count, 1)
+          threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
+            threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
+      break;
+    }
+    case WMTRenderCommandDXMTTessellationMeshDrawIndirect: {
+      struct wmtcmd_render_dxmt_tessellation_mesh_draw_indirect *body = (struct wmtcmd_render_dxmt_tessellation_mesh_draw_indirect *)next;
+      id<MTLBuffer> ia = (id<MTLBuffer>)body->indirect_args_buffer;
+      id<MTLBuffer> da = (id<MTLBuffer>)body->dispatch_args_buffer;
+      id<MTLBuffer> imm = (id<MTLBuffer>)body->imm_draw_arguments;
+      if (ia) wmt4_rs_ensure(b, ia);
+      if (da) wmt4_rs_ensure(b, da);
+      if (imm) wmt4_rs_ensure(b, imm);
+      uint64_t ia_base = ia ? ia.gpuAddress : 0;
+      s->obuf_mask |= (1u << SM50_BINDING_INDEX_INDIRECT_ARGUMENTS);
+      s->obuf_base[SM50_BINDING_INDEX_INDIRECT_ARGUMENTS] = ia_base;
+      s->ooff[SM50_BINDING_INDEX_INDIRECT_ARGUMENTS] = body->indirect_args_offset;
+      wmt4_table_set_addr(b, slot->obj_table, (ia_base ? ia_base + body->indirect_args_offset : 0), SM50_BINDING_INDEX_INDIRECT_ARGUMENTS);
+      s->dirty_stages |= MTLRenderStageObject;
+      wmt4_flush_render_tables(b, slot, enc, s);
+      [enc drawMeshThreadgroupsWithIndirectBuffer:(da ? da.gpuAddress + body->dispatch_args_offset : 0)
+                      threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
+                        threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
+      uint64_t imm_base = imm ? imm.gpuAddress : 0;
+      s->obuf_mask |= (1u << SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+      s->obuf_base[SM50_BINDING_INDEX_DRAW_ARGUMENTS] = imm_base;
+      s->ooff[SM50_BINDING_INDEX_DRAW_ARGUMENTS] = 0;
+      wmt4_table_set_addr(b, slot->obj_table, imm_base, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+      s->dirty_stages |= MTLRenderStageObject;
+      break;
+    }
+    case WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect: {
+      struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed_indirect *body = (struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed_indirect *)next;
+      id<MTLBuffer> ib = (id<MTLBuffer>)body->index_buffer;
+      id<MTLBuffer> ia = (id<MTLBuffer>)body->indirect_args_buffer;
+      id<MTLBuffer> da = (id<MTLBuffer>)body->dispatch_args_buffer;
+      id<MTLBuffer> imm = (id<MTLBuffer>)body->imm_draw_arguments;
+      if (ib) wmt4_rs_ensure(b, ib);
+      if (ia) wmt4_rs_ensure(b, ia);
+      if (da) wmt4_rs_ensure(b, da);
+      if (imm) wmt4_rs_ensure(b, imm);
+      uint64_t ib_base = ib ? ib.gpuAddress : 0;
+      s->obuf_mask |= (1u << SM50_BINDING_INDEX_INDEX_BUFFER);
+      s->obuf_base[SM50_BINDING_INDEX_INDEX_BUFFER] = ib_base;
+      s->ooff[SM50_BINDING_INDEX_INDEX_BUFFER] = body->index_buffer_offset;
+      wmt4_table_set_addr(b, slot->obj_table, (ib_base ? ib_base + body->index_buffer_offset : 0), SM50_BINDING_INDEX_INDEX_BUFFER);
+      uint64_t ia_base = ia ? ia.gpuAddress : 0;
+      s->obuf_mask |= (1u << SM50_BINDING_INDEX_INDIRECT_ARGUMENTS);
+      s->obuf_base[SM50_BINDING_INDEX_INDIRECT_ARGUMENTS] = ia_base;
+      s->ooff[SM50_BINDING_INDEX_INDIRECT_ARGUMENTS] = body->indirect_args_offset;
+      wmt4_table_set_addr(b, slot->obj_table, (ia_base ? ia_base + body->indirect_args_offset : 0), SM50_BINDING_INDEX_INDIRECT_ARGUMENTS);
+      s->dirty_stages |= MTLRenderStageObject;
+      wmt4_flush_render_tables(b, slot, enc, s);
+      [enc drawMeshThreadgroupsWithIndirectBuffer:(da ? da.gpuAddress + body->dispatch_args_offset : 0)
+                      threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
+                        threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
+      uint64_t imm_base = imm ? imm.gpuAddress : 0;
+      s->obuf_mask |= (1u << SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+      s->obuf_base[SM50_BINDING_INDEX_DRAW_ARGUMENTS] = imm_base;
+      s->ooff[SM50_BINDING_INDEX_DRAW_ARGUMENTS] = 0;
+      wmt4_table_set_addr(b, slot->obj_table, imm_base, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+      s->dirty_stages |= MTLRenderStageObject;
+      break;
+    }
     case WMTRenderCommandUpdateFence: {
       struct wmtcmd_render_fence_op *body = (struct wmtcmd_render_fence_op *)next;
       MTLStages st = 0;
@@ -6927,7 +7107,11 @@ wmt4_plan_parallel_render(
         t == WMTRenderCommandUpdateFence || t == WMTRenderCommandWaitForFence ||
         t == WMTRenderCommandSetVisibilityMode || t == WMTRenderCommandDispatchThreadsPerTile ||
         t == WMTRenderCommandExecuteCommandsInBuffer || t == WMTRenderCommandSetFragmentBytes ||
-        t == WMTRenderCommandDrawMeshThreadgroups || t == WMTRenderCommandDrawMeshThreadgroupsIndirect) {
+        t == WMTRenderCommandDrawMeshThreadgroups || t == WMTRenderCommandDrawMeshThreadgroupsIndirect ||
+        t == WMTRenderCommandDXMTGeometryDraw || t == WMTRenderCommandDXMTGeometryDrawIndexed ||
+        t == WMTRenderCommandDXMTGeometryDrawIndirect || t == WMTRenderCommandDXMTGeometryDrawIndexedIndirect ||
+        t == WMTRenderCommandDXMTTessellationMeshDraw || t == WMTRenderCommandDXMTTessellationMeshDrawIndexed ||
+        t == WMTRenderCommandDXMTTessellationMeshDrawIndirect || t == WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect) {
       return 0;
     }
     if (wmt4_is_draw_cmd(t))
