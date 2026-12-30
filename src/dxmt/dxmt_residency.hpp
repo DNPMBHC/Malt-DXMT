@@ -116,6 +116,7 @@ private:
   uint64_t token_ = 0;
   std::atomic<bool> alive_{false};
   std::atomic<bool> has_pending_{false};
+  bool trace_enabled_ = false;
   std::mutex mutex_;
   std::vector<WMT::Reference<WMT::Resource>> pending_add_;
   std::vector<WMT::Reference<WMT::Resource>> pending_remove_;

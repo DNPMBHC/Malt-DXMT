@@ -1907,6 +1907,8 @@ public:
   // State Machine
   //-----------------------------------------------------------------------------
 
+  virtual void OnStateCleared() {}
+
   void
   STDMETHODCALLTYPE
   ClearState() override {
@@ -1914,6 +1916,7 @@ public:
 
     ResetEncodingContextState();
     ResetD3D11ContextState();
+    OnStateCleared();
   }
 
 #pragma region InputAssembler

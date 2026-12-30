@@ -77,6 +77,7 @@ public:
   );
   void publishMailboxFrame(int slot, uint64_t seq, Rc<TextureAllocation> external_alloc = nullptr);
   bool isExternalAllocationBusy(const TextureAllocation *alloc);
+  void waitForAnyExternalSlot(uint64_t timeout_ms = 50);
   void drainMailbox();
   void shutdownMailbox();
   MailboxStats getMailboxStats() const;
@@ -131,8 +132,10 @@ private:
   void buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_ms, bool gamma_enable);
   void startMailboxThreadIfNeeded();
   bool ensureMailboxResourcesLocked();
-  void reapCompletedPresentsLocked(bool force_query);
-  bool acquireMailboxSlotLocked(WMT::Texture &out_texture, int &out_slot, uint64_t &out_seq);
+  void reapCompletedPresentsLocked();
+  void advanceCachedDoneSeq(uint64_t signaled);
+  bool acquireMailboxSlotLocked(WMT::Texture &out_texture, int &out_slot, uint64_t &out_seq, bool allow_pass2);
+  bool acquireMailboxSlot(WMT::Texture &out_texture, int &out_slot, uint64_t &out_seq);
   void presentThreadMain();
 
   WMT::Device device_;
@@ -183,7 +186,7 @@ private:
   uint64_t mailbox_slot_present_seq_[kMailboxSlots] = {};
   uint64_t mailbox_next_seq_ = 0;
   uint64_t present_next_seq_ = 0;
-  uint64_t cached_present_done_seq_ = 0;
+  std::atomic<uint64_t> cached_present_done_seq_{0};
   uint64_t mailbox_width_ = 0;
   uint64_t mailbox_height_ = 0;
   WMTPixelFormat mailbox_format_ = WMTPixelFormatInvalid;

@@ -222,6 +222,11 @@ CommandQueue::WaitForFinishThread() {
   uint64_t acc_gpu_frame_id = ~0ull;
   uint64_t acc_gpu_dur_ns = 0;
   uint64_t acc_gpu_end_ns = 0;
+  bool overflow_recovery = false;
+  static const bool fetch_cmdbuf_logs = []() {
+    auto v = env::getEnvVar("DXMT_METAL_LOGS");
+    return !v.empty() && v != "0";
+  }();
   std::array<WMTCompletionRecord, 16> batch = {};
 
   auto publish_frame_gpu = [&](uint64_t dur, uint64_t end_ns) {
@@ -233,6 +238,7 @@ CommandQueue::WaitForFinishThread() {
     uint64_t prev = ewma_gpu_duration_ns_.load(std::memory_order_relaxed);
     uint64_t next = prev == 0 ? dur : (prev * 7 + dur) / 8;
     ewma_gpu_duration_ns_.store(next, std::memory_order_relaxed);
+    last_gpu_seq_.fetch_add(1, std::memory_order_release);
   };
 
   auto complete_chunk_immediate = [](CommandChunk &chunk, uint32_t status) {
@@ -258,12 +264,13 @@ CommandQueue::WaitForFinishThread() {
     while (completed_seq[retire_seq % kCommandChunkCount] == retire_seq) {
       size_t slot = retire_seq % kCommandChunkCount;
       auto &chunk = chunks[slot];
+      if (acc_gpu_frame_id != ~0ull && chunk.frame_ != acc_gpu_frame_id && acc_gpu_dur_ns > 0) {
+        publish_frame_gpu(acc_gpu_dur_ns, acc_gpu_end_ns);
+        acc_gpu_dur_ns = 0;
+        acc_gpu_end_ns = 0;
+        acc_gpu_frame_id = ~0ull;
+      }
       if (completed_gpu_dur_ns[slot] > 0) {
-        if (acc_gpu_frame_id != ~0ull && chunk.frame_ != acc_gpu_frame_id) {
-          publish_frame_gpu(acc_gpu_dur_ns, acc_gpu_end_ns);
-          acc_gpu_dur_ns = 0;
-          acc_gpu_end_ns = 0;
-        }
         acc_gpu_frame_id = chunk.frame_;
         acc_gpu_dur_ns += completed_gpu_dur_ns[slot];
         if (completed_gpu_end_ns[slot] > acc_gpu_end_ns)
@@ -271,11 +278,13 @@ CommandQueue::WaitForFinishThread() {
         completed_gpu_dur_ns[slot] = 0;
         completed_gpu_end_ns[slot] = 0;
       }
-      if (chunk.attached_cmdbuf && chunk.attached_cmdbuf.logs()) {
+      if ((fetch_cmdbuf_logs || completed_status[slot] == WMTCommandBufferStatusError) &&
+          chunk.attached_cmdbuf && chunk.attached_cmdbuf.logs()) {
         for (auto &log : chunk.attached_cmdbuf.logs().elements()) {
           ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
         }
       }
+      completed_status[slot] = 0;
       if (chunk.signal_frame_latency_fence_ != ~0ull) {
         if (acc_gpu_frame_id == chunk.frame_ && acc_gpu_dur_ns > 0) {
           publish_frame_gpu(acc_gpu_dur_ns, acc_gpu_end_ns);
@@ -305,9 +314,12 @@ CommandQueue::WaitForFinishThread() {
       break;
 
     if (completion_monitor_) {
-      uint32_t n = WMTCompletionMonitor_wait(completion_monitor_, batch.data(), (uint32_t)batch.size(), 20);
+      uint32_t wait_ms = overflow_recovery ? 2 : 20;
+      uint32_t n = WMTCompletionMonitor_wait(completion_monitor_, batch.data(), (uint32_t)batch.size(), wait_ms);
       for (uint32_t i = 0; i < n; i++) {
         const auto &rec = batch[i];
+        if (rec.reserved & WMT_COMPLETION_FLAG_OVERFLOW)
+          overflow_recovery = true;
         if (rec.seq < retire_seq)
           continue;
         size_t slot = rec.seq % kCommandChunkCount;
@@ -323,8 +335,29 @@ CommandQueue::WaitForFinishThread() {
         completed_seq[slot] = rec.seq;
         completed_status[slot] = rec.status;
       }
+      if (overflow_recovery) {
+        submitted = ready_for_commit.load(std::memory_order_acquire);
+        bool any_pending = false;
+        for (uint64_t s = retire_seq; s < submitted; s++) {
+          size_t slot = s % kCommandChunkCount;
+          if (completed_seq[slot] == s)
+            continue;
+          auto &chunk = chunks[slot];
+          if (!chunk.attached_cmdbuf)
+            continue;
+          uint32_t st = (uint32_t)chunk.attached_cmdbuf.status();
+          if (st >= WMTCommandBufferStatusCompleted) {
+            complete_chunk_immediate(chunk, st);
+            completed_seq[slot] = s;
+            completed_status[slot] = st;
+          } else {
+            any_pending = true;
+          }
+        }
+        if (!any_pending)
+          overflow_recovery = false;
+      }
       retire_in_order();
-      (void)completed_status;
     } else {
       ready_for_commit.wait(retire_seq, std::memory_order_acquire);
       if (stopped.load(std::memory_order_acquire) && retire_seq >= ready_for_commit.load(std::memory_order_acquire))

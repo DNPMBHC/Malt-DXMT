@@ -195,6 +195,7 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
 #ifndef __i386__
     if (flags.test(TextureAllocationFlag::GpuManaged) && device_.hasUnifiedMemory()) {
       options = (options & ~WMTResourceStorageModeMemoryless) | WMTResourceStorageModeShared;
+      flags.set(TextureAllocationFlag::UmaCoherent);
     }
 #endif
     info.options = options;

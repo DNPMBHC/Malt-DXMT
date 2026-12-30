@@ -56,6 +56,7 @@ PresentPolicyModeName(PresentPolicyMode mode) {
 struct PresentDecision {
   bool allow_mailbox = false;
   double after_minimum_duration_s = 0.0;
+  double soft_cap_interval_s = 0.0;
   uint32_t active_divider = 0;
   double p95_gpu_ms = 0.0;
   double ewma_gpu_ms = 0.0;
@@ -142,11 +143,16 @@ public:
 
     switch (mode_) {
     case PresentPolicyMode::Competitive: {
-      // Decouple async mailbox from vsync_duration==0 when uncapped or soft-capped.
-      // Only enforce afterMinimumDuration when explicitly requested by user/game (effective_sync > 0 or fps cap).
+      // Decouple async mailbox from soft FPS caps; only drop to direct when explicit VSync is requested.
       double sync_dur = effective_sync > 0 ? phaseAlignedDuration(effective_sync, refresh_hz) : 0.0;
-      out.after_minimum_duration_s = std::max(sync_dur, fps_cap_dur);
-      out.allow_mailbox = mailbox_configured && (out.after_minimum_duration_s == 0.0);
+      if (mailbox_configured && sync_dur == 0.0) {
+        out.allow_mailbox = true;
+        out.after_minimum_duration_s = 0.0;
+        out.soft_cap_interval_s = fps_cap_dur;
+      } else {
+        out.after_minimum_duration_s = std::max(sync_dur, fps_cap_dur);
+        out.allow_mailbox = false;
+      }
       out.active_divider = effective_sync;
       return out;
     }
@@ -155,13 +161,16 @@ public:
       // Heavy 3D -> Direct Zero-Copy Present (avoids extra copy & d2 phase penalty on GPU-bound workloads).
       // Light/high-FPS -> Zero-Copy Async Mailbox (prevents nextDrawable() stalling encode thread).
       double sync_dur = effective_sync > 0 ? phaseAlignedDuration(effective_sync, refresh_hz) : 0.0;
-      out.after_minimum_duration_s = std::max(sync_dur, fps_cap_dur);
       out.active_divider = effective_sync;
 
-      if (!mailbox_configured || out.after_minimum_duration_s > 0.0) {
+      if (!mailbox_configured || sync_dur > 0.0) {
+        out.after_minimum_duration_s = std::max(sync_dur, fps_cap_dur);
         out.allow_mailbox = false;
         return out;
       }
+
+      out.after_minimum_duration_s = 0.0;
+      out.soft_cap_interval_s = fps_cap_dur;
 
       // Hysteresis thresholds relative to refresh period:
       // Switch to Direct when GPU work approaches/exceeds 90% of a refresh cycle (e.g. >7.5ms at 120Hz);
@@ -173,7 +182,7 @@ public:
       if (window_count_ >= 4) {
         if (throughput_use_mailbox_) {
           if (metric_ms > heavy_thresh_ms) {
-            if (++throughput_switch_streak_ >= 8) {
+            if (++throughput_switch_streak_ >= 4) {
               throughput_use_mailbox_ = false;
               throughput_switch_streak_ = 0;
             }
@@ -182,7 +191,7 @@ public:
           }
         } else {
           if (metric_ms < light_thresh_ms) {
-            if (++throughput_switch_streak_ >= 16) {
+            if (++throughput_switch_streak_ >= 8) {
               throughput_use_mailbox_ = true;
               throughput_switch_streak_ = 0;
             }
@@ -252,8 +261,9 @@ private:
   uint32_t window_count_ = 0;
   double ewma_gpu_ms_ = 0.0;
 
-  // Throughput mode adaptive direct/mailbox switch (start Direct for zero-copy heavy workloads).
-  bool throughput_use_mailbox_ = false;
+  // Throughput mode starts in Mailbox to avoid 16-frame cold-start Direct stalls on light workloads;
+  // switches to Direct within 4 completed frames once heavy GPU load is detected.
+  bool throughput_use_mailbox_ = true;
   uint32_t throughput_switch_streak_ = 0;
 
   // Paced mode integer divider state.

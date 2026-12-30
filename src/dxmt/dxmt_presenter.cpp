@@ -98,19 +98,23 @@ Presenter::startMailboxThreadIfNeeded() {
   present_queue_ = device_.newCommandQueue(8);
   present_event_ = device_.newSharedEvent();
   present_next_seq_ = 0;
-  cached_present_done_seq_ = 0;
+  cached_present_done_seq_.store(0, std::memory_order_release);
   present_thread_ = dxmt::thread([this]() { this->presentThreadMain(); });
 }
 
 void
-Presenter::reapCompletedPresentsLocked(bool force_query) {
-  if (present_event_ && (force_query || cached_present_done_seq_ < present_next_seq_)) {
-    uint64_t signaled = present_event_.signaledValue();
-    if (signaled > cached_present_done_seq_)
-      cached_present_done_seq_ = signaled;
+Presenter::advanceCachedDoneSeq(uint64_t signaled) {
+  uint64_t cur = cached_present_done_seq_.load(std::memory_order_relaxed);
+  while (signaled > cur &&
+         !cached_present_done_seq_.compare_exchange_weak(cur, signaled, std::memory_order_release, std::memory_order_relaxed)) {
   }
+}
+
+void
+Presenter::reapCompletedPresentsLocked() {
+  uint64_t done = cached_present_done_seq_.load(std::memory_order_acquire);
   for (auto &entry : in_flight_external_) {
-    if (entry.alloc && entry.done_seq <= cached_present_done_seq_) {
+    if (entry.alloc && entry.done_seq <= done) {
       entry.alloc = nullptr;
       entry.done_seq = 0;
     }
@@ -132,11 +136,17 @@ Presenter::drainMailbox() {
     wait_seq = present_next_seq_;
     ev = present_event_;
   }
-  if (ev && wait_seq > 0 && ev.signaledValue() < wait_seq)
-    ev.waitUntilSignaledValue(wait_seq, 2000);
+  if (ev && wait_seq > 0) {
+    uint64_t sig = ev.signaledValue();
+    advanceCachedDoneSeq(sig);
+    if (sig < wait_seq) {
+      ev.waitUntilSignaledValue(wait_seq, 2000);
+      advanceCachedDoneSeq(ev.signaledValue());
+    }
+  }
   {
     std::lock_guard<dxmt::mutex> lock(mailbox_mutex_);
-    reapCompletedPresentsLocked(true);
+    reapCompletedPresentsLocked();
     for (auto &entry : in_flight_external_) {
       entry.alloc = nullptr;
       entry.done_seq = 0;
@@ -217,7 +227,9 @@ Presenter::setWindowVisible(bool visible) {
 }
 
 bool
-Presenter::acquireMailboxSlotLocked(WMT::Texture &out_texture, int &out_slot, uint64_t &out_seq) {
+Presenter::acquireMailboxSlotLocked(
+    WMT::Texture &out_texture, int &out_slot, uint64_t &out_seq, bool allow_pass2
+) {
   out_texture = WMT::Texture{NULL_OBJECT_HANDLE};
   out_slot = -1;
   out_seq = 0;
@@ -227,25 +239,28 @@ Presenter::acquireMailboxSlotLocked(WMT::Texture &out_texture, int &out_slot, ui
       mailbox_format_ != layer_props_.pixel_format) {
     return false;
   }
-  reapCompletedPresentsLocked(false);
+  reapCompletedPresentsLocked();
+  uint64_t done_seq = cached_present_done_seq_.load(std::memory_order_acquire);
 
-  auto find_free_slot = [this]() -> int {
+  auto find_free_slot = [this, done_seq, allow_pass2]() -> int {
     // Pass 1: slot is neither presenting nor latest AND both main render & present blit finished.
     for (size_t i = 0; i < kMailboxSlots; i++) {
       if ((int)i == mailbox_presenting_slot_ || (!mailbox_latest_is_external_ && (int)i == mailbox_latest_slot_))
         continue;
-      if (mailbox_slot_present_seq_[i] > cached_present_done_seq_)
+      if (mailbox_slot_present_seq_[i] > done_seq)
         continue;
       if (mailbox_slot_encoded_seq_[i] <= mailbox_slot_completed_seq_[i])
         return (int)i;
     }
+    if (!allow_pass2)
+      return -1;
     // Pass 2: oldest in-flight slot whose present blit finished (safe in main-queue FIFO order).
     uint64_t oldest = ~0ull;
     int chosen = -1;
     for (size_t i = 0; i < kMailboxSlots; i++) {
       if ((int)i == mailbox_presenting_slot_ || (!mailbox_latest_is_external_ && (int)i == mailbox_latest_slot_))
         continue;
-      if (mailbox_slot_present_seq_[i] > cached_present_done_seq_)
+      if (mailbox_slot_present_seq_[i] > done_seq)
         continue;
       if (mailbox_slot_encoded_seq_[i] < oldest) {
         oldest = mailbox_slot_encoded_seq_[i];
@@ -256,10 +271,6 @@ Presenter::acquireMailboxSlotLocked(WMT::Texture &out_texture, int &out_slot, ui
   };
 
   int chosen_slot = find_free_slot();
-  if (chosen_slot < 0) {
-    reapCompletedPresentsLocked(true);
-    chosen_slot = find_free_slot();
-  }
   if (chosen_slot < 0 || !mailbox_textures_[chosen_slot])
     return false;
   out_texture = mailbox_textures_[chosen_slot];
@@ -267,6 +278,23 @@ Presenter::acquireMailboxSlotLocked(WMT::Texture &out_texture, int &out_slot, ui
   out_seq = ++mailbox_next_seq_;
   mailbox_slot_encoded_seq_[chosen_slot] = out_seq;
   return true;
+}
+
+bool
+Presenter::acquireMailboxSlot(WMT::Texture &out_texture, int &out_slot, uint64_t &out_seq) {
+  WMT::Reference<WMT::SharedEvent> ev;
+  {
+    std::lock_guard<dxmt::mutex> lock(mailbox_mutex_);
+    // Try strictly completed slots (Pass 1) first so a stale cached_present_done_seq_ never
+    // traps Pass 2 into repeatedly overwriting a single slot and starving publishMailboxFrame().
+    if (acquireMailboxSlotLocked(out_texture, out_slot, out_seq, false))
+      return true;
+    ev = present_event_;
+  }
+  if (ev)
+    advanceCachedDoneSeq(ev.signaledValue());
+  std::lock_guard<dxmt::mutex> lock(mailbox_mutex_);
+  return acquireMailboxSlotLocked(out_texture, out_slot, out_seq, true);
 }
 
 bool
@@ -286,10 +314,9 @@ Presenter::tryAcquireMailboxForUpscale(
       src_hint.pixelFormat() != layer_props_.pixel_format) {
     return false;
   }
-  std::lock_guard<dxmt::mutex> lock(mailbox_mutex_);
   int slot = -1;
   uint64_t seq = 0;
-  if (!acquireMailboxSlotLocked(out_texture, slot, seq))
+  if (!acquireMailboxSlot(out_texture, slot, seq))
     return false;
   out_ticket.slot = slot;
   out_ticket.seq = seq;
@@ -349,21 +376,63 @@ bool
 Presenter::isExternalAllocationBusy(const TextureAllocation *alloc) {
   if (!alloc)
     return false;
+  WMT::Reference<WMT::SharedEvent> ev;
+  bool found_in_flight = false;
+  {
+    std::lock_guard<dxmt::mutex> lock(mailbox_mutex_);
+    reapCompletedPresentsLocked();
+    if (mailbox_latest_external_alloc_.ptr() == alloc || mailbox_presenting_external_alloc_.ptr() == alloc)
+      return true;
+    for (const auto &entry : in_flight_external_) {
+      if (entry.alloc.ptr() == alloc) {
+        found_in_flight = true;
+        ev = present_event_;
+        break;
+      }
+    }
+    if (!found_in_flight)
+      return false;
+  }
+  // Query signaledValue outside mailbox_mutex_ to avoid blocking present thread.
+  if (ev)
+    advanceCachedDoneSeq(ev.signaledValue());
   std::lock_guard<dxmt::mutex> lock(mailbox_mutex_);
-  reapCompletedPresentsLocked(false);
+  reapCompletedPresentsLocked();
   if (mailbox_latest_external_alloc_.ptr() == alloc || mailbox_presenting_external_alloc_.ptr() == alloc)
     return true;
-  for (const auto &entry : in_flight_external_) {
-    if (entry.alloc.ptr() == alloc) {
-      reapCompletedPresentsLocked(true);
-      break;
-    }
-  }
   for (const auto &entry : in_flight_external_) {
     if (entry.alloc.ptr() == alloc)
       return true;
   }
   return false;
+}
+
+void
+Presenter::waitForAnyExternalSlot(uint64_t timeout_ms) {
+  uint64_t target_seq = 0;
+  WMT::Reference<WMT::SharedEvent> ev;
+  {
+    std::lock_guard<dxmt::mutex> lock(mailbox_mutex_);
+    uint64_t earliest = ~0ull;
+    for (const auto &entry : in_flight_external_) {
+      if (entry.alloc && entry.done_seq < earliest)
+        earliest = entry.done_seq;
+    }
+    if (earliest != ~0ull) {
+      target_seq = earliest;
+      ev = present_event_;
+    }
+  }
+  if (ev && target_seq > 0) {
+    uint64_t sig = ev.signaledValue();
+    advanceCachedDoneSeq(sig);
+    if (sig < target_seq) {
+      ev.waitUntilSignaledValue(target_seq, timeout_ms);
+      advanceCachedDoneSeq(ev.signaledValue());
+    }
+    std::lock_guard<dxmt::mutex> lock(mailbox_mutex_);
+    reapCompletedPresentsLocked();
+  }
 }
 
 void
@@ -449,7 +518,7 @@ Presenter::presentThreadMain() {
       });
       if (mailbox_stop_)
         break;
-      reapCompletedPresentsLocked(false);
+      reapCompletedPresentsLocked();
       is_external = mailbox_latest_is_external_;
       slot = mailbox_latest_slot_;
       mailbox_latest_is_external_ = false;
@@ -470,15 +539,39 @@ Presenter::presentThreadMain() {
       expected_w = mailbox_width_;
       expected_h = mailbox_height_;
       expected_fmt = mailbox_format_;
-      if (!mailbox_sync_wait_ && ev && present_next_seq_ >= cached_present_done_seq_ + kMaxInFlightPresents) {
-        reapCompletedPresentsLocked(true);
-        if (present_next_seq_ >= cached_present_done_seq_ + kMaxInFlightPresents)
-          wait_for_pseq = present_next_seq_ - (kMaxInFlightPresents - 1);
+      uint64_t done_seq = cached_present_done_seq_.load(std::memory_order_acquire);
+      if (!mailbox_sync_wait_ && ev && present_next_seq_ >= done_seq + kMaxInFlightPresents) {
+        wait_for_pseq = present_next_seq_ - (kMaxInFlightPresents - 1);
       }
     }
 
-    if (wait_for_pseq > 0 && ev)
-      ev.waitUntilSignaledValue(wait_for_pseq, 16);
+    if (!mailbox_sync_wait_ && ev) {
+      uint64_t sig = ev.signaledValue();
+      advanceCachedDoneSeq(sig);
+      if (wait_for_pseq > 0) {
+        while (sig < wait_for_pseq) {
+          {
+            std::lock_guard<dxmt::mutex> lock(mailbox_mutex_);
+            if (mailbox_stop_)
+              break;
+          }
+          ev.waitUntilSignaledValue(wait_for_pseq, 16);
+          sig = ev.signaledValue();
+          advanceCachedDoneSeq(sig);
+          // Never allow in-flight presents to wrap and overwrite in_flight_external_[pseq % kMailboxSlots].
+          if (present_next_seq_ < sig + kMailboxSlots)
+            break;
+        }
+      }
+      std::lock_guard<dxmt::mutex> lock(mailbox_mutex_);
+      if (mailbox_stop_) {
+        mailbox_presenting_slot_ = -1;
+        mailbox_presenting_external_alloc_ = nullptr;
+        mailbox_done_cv_.notify_all();
+        break;
+      }
+      reapCompletedPresentsLocked();
+    }
 
     bool presented = false;
     if (src_texture && queue) {
@@ -547,7 +640,7 @@ Presenter::presentThreadMain() {
       std::lock_guard<dxmt::mutex> lock(mailbox_mutex_);
       if (presented && submitted_pseq > 0) {
         if (is_external && ext_alloc) {
-          reapCompletedPresentsLocked(false);
+          reapCompletedPresentsLocked();
           size_t idx = (size_t)(submitted_pseq % kMailboxSlots);
           in_flight_external_[idx].alloc = std::move(ext_alloc);
           in_flight_external_[idx].done_seq = submitted_pseq;
@@ -759,8 +852,7 @@ Presenter::encodeCommands(
   uint64_t chosen_seq = 0;
 
   if (allow_mailbox && async_mailbox_configured_ && out_ticket && mailbox_ready_.load(std::memory_order_acquire)) {
-    std::lock_guard<dxmt::mutex> lock(mailbox_mutex_);
-    acquireMailboxSlotLocked(target_texture, chosen_slot, chosen_seq);
+    acquireMailboxSlot(target_texture, chosen_slot, chosen_seq);
   }
 
   if (!target_texture.handle) {

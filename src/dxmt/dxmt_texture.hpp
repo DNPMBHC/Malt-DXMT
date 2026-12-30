@@ -39,6 +39,7 @@ enum class TextureAllocationFlag : uint32_t {
   Shared = 5,
   ShaderReadonly = 6,
   AllocatedOnHeap = 7,
+  UmaCoherent = 8,
 };
 
 struct TextureViewDescriptor {

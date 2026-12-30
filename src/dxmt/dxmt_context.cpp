@@ -977,10 +977,16 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         uint32_t epoch = 0;
       };
       std::array<Slot, kTableSize> clear_map = {};
+      std::array<Slot, kTableSize> depth_clear_map = {};
+      std::array<Slot, kTableSize> stencil_clear_map = {};
       std::array<Slot, kTableSize> render_map = {};
+      std::array<Slot, kTableSize> resolve_render_map = {};
       std::array<Slot, kTableSize> dsv_render_map = {};
       for (auto &s : clear_map) s.idx = kInvalidIdx;
+      for (auto &s : depth_clear_map) s.idx = kInvalidIdx;
+      for (auto &s : stencil_clear_map) s.idx = kInvalidIdx;
       for (auto &s : render_map) s.idx = kInvalidIdx;
+      for (auto &s : resolve_render_map) s.idx = kInvalidIdx;
       for (auto &s : dsv_render_map) s.idx = kInvalidIdx;
 
       auto hash_key = [](uintptr_t k) -> size_t {
@@ -1005,14 +1011,22 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       auto insert_slot = [&](std::array<Slot, kTableSize> &tbl, uintptr_t key, uint32_t idx, uint32_t ep) {
         if (!key) return;
         size_t pos = hash_key(key);
+        size_t free_pos = kTableSize;
         for (size_t probe = 0; probe < 8; probe++) {
-          auto &s = tbl[(pos + probe) & kTableMask];
-          if (s.key == key || s.key == 0 || s.epoch != ep || s.idx == kInvalidIdx) {
+          size_t cur_pos = (pos + probe) & kTableMask;
+          auto &s = tbl[cur_pos];
+          if (s.key == key) {
             s = {key, idx, ep};
             return;
           }
+          if (s.key == 0) {
+            tbl[free_pos < kTableSize ? free_pos : cur_pos] = {key, idx, ep};
+            return;
+          }
+          if (free_pos == kTableSize && (s.epoch != ep || s.idx == kInvalidIdx))
+            free_pos = cur_pos;
         }
-        tbl[pos] = {key, idx, ep};
+        tbl[free_pos < kTableSize ? free_pos : pos] = {key, idx, ep};
       };
       auto clear_slot = [&](std::array<Slot, kTableSize> &tbl, uintptr_t key) {
         if (!key) return;
@@ -1028,7 +1042,12 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         }
       };
 
+      constexpr uint32_t kMaxReorderScan = 24;
       auto can_reorder_across = [&](uint32_t from, uint32_t to) -> bool {
+        if (to <= from + 1)
+          return true;
+        if (to - from > kMaxReorderScan)
+          return false;
         EncoderData *former = encoders[from];
         EncoderData *latter = encoders[to];
         for (uint32_t k = from + 1; k < to; k++) {
@@ -1071,14 +1090,19 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
               g_pg_scans++;
               checkEncoderRelation(encoders[ridx], cur);
             }
+            if (clr->clear_dsv & 1)
+              insert_slot(depth_clear_map, key, i, cur_epoch);
+            if (clr->clear_dsv & 2)
+              insert_slot(stencil_clear_map, key, i, cur_epoch);
+          } else {
+            insert_slot(clear_map, key, i, cur_epoch);
           }
-          insert_slot(clear_map, key, i, cur_epoch);
           continue;
         }
         if (cur->type == EncoderType::Resolve) {
           auto *res = static_cast<ResolveEncoderData *>(cur);
           uintptr_t src_alloc = reinterpret_cast<uintptr_t>(res->src->allocation);
-          uint32_t ridx = lookup_slot(render_map, src_alloc, cur_epoch);
+          uint32_t ridx = lookup_slot(resolve_render_map, src_alloc, cur_epoch);
           if (ridx != kInvalidIdx && encoders[ridx]->type == EncoderType::Render && can_reorder_across(ridx, i)) {
             g_pg_scans++;
             auto op = checkEncoderRelation(encoders[ridx], cur);
@@ -1092,25 +1116,25 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         if (cur->type == EncoderType::Render) {
           auto *r = static_cast<RenderEncoderData *>(cur);
           // 1) Fold pending Clear passes targeting any attachment of this Render pass.
-          auto try_fold_clear = [&](uintptr_t att_key) {
-            uint32_t cidx = lookup_slot(clear_map, att_key, cur_epoch);
+          auto try_fold_clear = [&](std::array<Slot, kTableSize> &tbl, uintptr_t att_key) {
+            uint32_t cidx = lookup_slot(tbl, att_key, cur_epoch);
             if (cidx != kInvalidIdx && encoders[cidx]->type == EncoderType::Clear && can_reorder_across(cidx, i)) {
               g_pg_scans++;
               checkEncoderRelation(encoders[cidx], cur);
               if (encoders[cidx]->type == EncoderType::Null) {
                 g_pg_clears++;
-                clear_slot(clear_map, att_key);
+                clear_slot(tbl, att_key);
               }
             }
           };
           for (unsigned c = 0; c < r->render_target_count; c++) {
             if (r->colors[c].attachment)
-              try_fold_clear(reinterpret_cast<uintptr_t>(r->colors[c].attachment.ptr()));
+              try_fold_clear(clear_map, reinterpret_cast<uintptr_t>(r->colors[c].attachment.ptr()));
           }
           if (r->depth.attachment)
-            try_fold_clear(reinterpret_cast<uintptr_t>(r->depth.attachment.ptr()));
+            try_fold_clear(depth_clear_map, reinterpret_cast<uintptr_t>(r->depth.attachment.ptr()));
           if (r->stencil.attachment)
-            try_fold_clear(reinterpret_cast<uintptr_t>(r->stencil.attachment.ptr()));
+            try_fold_clear(stencil_clear_map, reinterpret_cast<uintptr_t>(r->stencil.attachment.ptr()));
 
           // 2) Merge with previous compatible Render pass sharing the same primary attachment.
           uintptr_t rkey = primary_rt_key(r);
@@ -1127,8 +1151,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
             if (!r->colors[c].attachment)
               continue;
             uintptr_t alloc_c = reinterpret_cast<uintptr_t>(r->colors[c].attachment->allocation);
-            if (alloc_c != rkey)
-              insert_slot(render_map, alloc_c, i, cur_epoch);
+            insert_slot(resolve_render_map, alloc_c, i, cur_epoch);
           }
           if (r->depth.attachment)
             insert_slot(dsv_render_map, reinterpret_cast<uintptr_t>(r->depth.attachment.ptr()), i, cur_epoch);
@@ -1165,8 +1188,11 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   readbacks.timestamp = timestamp_state_.flush(cmdbuf);
 
   std::vector<WMTBatchPassDesc> batch;
-  if (batch_encode_enabled_ && encoder_index > 0)
+  std::vector<EncoderData *> deferred_destroy;
+  if (batch_encode_enabled_ && encoder_index > 0) {
     batch.reserve(std::min<unsigned>(encoder_index, 256));
+    deferred_destroy.reserve(std::min<unsigned>(encoder_index, 256));
+  }
 
   auto alloc_fences = [&](const std::vector<obj_handle_t> &vec, struct WMTMemoryPointer &ptr_out, uint32_t &cnt_out) {
     cnt_out = static_cast<uint32_t>(vec.size());
@@ -1179,6 +1205,22 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     ptr_out.set(dst);
   };
 
+  auto destroy_deferred = [&]() {
+    for (EncoderData *enc : deferred_destroy) {
+      switch (enc->type) {
+      case EncoderType::Render: static_cast<RenderEncoderData *>(enc)->~RenderEncoderData(); break;
+      case EncoderType::Compute: static_cast<ComputeEncoderData *>(enc)->~ComputeEncoderData(); break;
+      case EncoderType::Blit: static_cast<BlitEncoderData *>(enc)->~BlitEncoderData(); break;
+      case EncoderType::Clear: static_cast<ClearEncoderData *>(enc)->~ClearEncoderData(); break;
+      case EncoderType::Resolve: static_cast<ResolveEncoderData *>(enc)->~ResolveEncoderData(); break;
+      case EncoderType::SignalEvent: static_cast<SignalEventData *>(enc)->~SignalEventData(); break;
+      case EncoderType::WaitForEvent: static_cast<WaitForEventData *>(enc)->~WaitForEventData(); break;
+      default: break;
+      }
+    }
+    deferred_destroy.clear();
+  };
+
   std::vector<obj_handle_t> f_w_pre, f_w_frag, f_u_pre, f_u_frag;
   auto flush_batch = [&]() {
     if (batch.empty())
@@ -1187,6 +1229,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     batch_encode_calls_++;
     batch_encode_passes_ += batch.size();
     batch.clear();
+    destroy_deferred();
   };
 
   while (encoder_index) {
@@ -1273,7 +1316,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         alloc_fences(f_u_pre, p.update_fences_pre, p.update_fences_pre_count);
         alloc_fences(f_u_frag, p.update_fences_frag, p.update_fences_frag_count);
         batch.push_back(p);
-        data->~RenderEncoderData();
+        deferred_destroy.push_back(data);
         break;
       }
       flush_batch();
@@ -1385,7 +1428,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         alloc_fences(f_w_pre, p.wait_fences_pre, p.wait_fences_pre_count);
         alloc_fences(f_u_pre, p.update_fences_pre, p.update_fences_pre_count);
         batch.push_back(p);
-        data->~ComputeEncoderData();
+        deferred_destroy.push_back(data);
         break;
       }
       flush_batch();
@@ -1418,7 +1461,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         alloc_fences(f_w_pre, p.wait_fences_pre, p.wait_fences_pre_count);
         alloc_fences(f_u_pre, p.update_fences_pre, p.update_fences_pre_count);
         batch.push_back(p);
-        data->~BlitEncoderData();
+        deferred_destroy.push_back(data);
         break;
       }
       flush_batch();
@@ -1507,7 +1550,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           alloc_fences(f_w_frag, p.wait_fences_frag, p.wait_fences_frag_count);
           alloc_fences(f_u_frag, p.update_fences_frag, p.update_fences_frag_count);
           batch.push_back(p);
-          data->~ClearEncoderData();
+          deferred_destroy.push_back(data);
           break;
         }
         flush_batch();
@@ -1544,7 +1587,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           alloc_fences(f_w_frag, p.wait_fences_frag, p.wait_fences_frag_count);
           alloc_fences(f_u_frag, p.update_fences_frag, p.update_fences_frag_count);
           batch.push_back(p);
-          data->~ResolveEncoderData();
+          deferred_destroy.push_back(data);
           break;
         }
         flush_batch();
@@ -1629,7 +1672,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         p.event = data->event.handle;
         p.event_value = data->value;
         batch.push_back(p);
-        data->~SignalEventData();
+        deferred_destroy.push_back(data);
         break;
       }
       flush_batch();
@@ -1645,7 +1688,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         p.event = data->event.handle;
         p.event_value = data->value;
         batch.push_back(p);
-        data->~WaitForEventData();
+        deferred_destroy.push_back(data);
         break;
       }
       flush_batch();

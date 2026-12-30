@@ -627,6 +627,11 @@ public:
   }
 
   void
+  OnStateCleared() override {
+    active_visibility_queries_ = 0;
+  }
+
+  void
   Commit() override {
     promote_flush = false;
     passes_since_commit_ = 0;

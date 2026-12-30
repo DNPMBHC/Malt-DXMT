@@ -222,6 +222,90 @@ static int run_barrier_test(ID3D11Device *dev, ID3D11DeviceContext *ctx, PFN_D3D
     return failed == 0 ? 0 : 1;
 }
 
+static int run_msaa_resolve_test(ID3D11Device *dev, ID3D11DeviceContext *ctx, PFN_D3DCompile pCompile, int iters) {
+    static const char *kFillHLSL =
+        "cbuffer CB : register(b0) { float4 col; };\n"
+        "float4 VSMain(uint vid : SV_VertexID) : SV_POSITION {\n"
+        "    float2 pts[3] = { float2(-1.0, -1.0), float2(-1.0, 3.0), float2(3.0, -1.0) };\n"
+        "    return float4(pts[vid], 0.0, 1.0);\n"
+        "}\n"
+        "float4 PSMain() : SV_TARGET { return col; }\n";
+    ID3DBlob *vsb = compile_hlsl(pCompile, kFillHLSL, "VSMain", "vs_5_0");
+    ID3DBlob *psb = compile_hlsl(pCompile, kFillHLSL, "PSMain", "ps_5_0");
+    if (!vsb || !psb) return 2;
+    ID3D11VertexShader *vs = NULL;
+    ID3D11PixelShader *ps = NULL;
+    ID3D11Device_CreateVertexShader(dev, ID3D10Blob_GetBufferPointer(vsb), ID3D10Blob_GetBufferSize(vsb), NULL, &vs);
+    ID3D11Device_CreatePixelShader(dev, ID3D10Blob_GetBufferPointer(psb), ID3D10Blob_GetBufferSize(psb), NULL, &ps);
+    ID3D10Blob_Release(vsb); ID3D10Blob_Release(psb);
+
+    D3D11_TEXTURE2D_DESC td = {0};
+    td.Width = 64; td.Height = 64; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 4;
+    td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ID3D11Texture2D *msaa = NULL, *resolved = NULL, *st = NULL;
+    ID3D11Device_CreateTexture2D(dev, &td, NULL, &msaa);
+    td.SampleDesc.Count = 1;
+    ID3D11Device_CreateTexture2D(dev, &td, NULL, &resolved);
+    td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ID3D11Device_CreateTexture2D(dev, &td, NULL, &st);
+    ID3D11RenderTargetView *rtv = NULL;
+    ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)msaa, NULL, &rtv);
+
+    D3D11_BUFFER_DESC cbd = {0};
+    cbd.ByteWidth = 16; cbd.Usage = D3D11_USAGE_DYNAMIC;
+    cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    ID3D11Buffer *cb = NULL;
+    ID3D11Device_CreateBuffer(dev, &cbd, NULL, &cb);
+
+    D3D11_VIEWPORT vp = { 0, 0, 64, 64, 0, 1 };
+    int passed = 0, failed = 0;
+    for (int i = 1; i <= iters; i++) {
+        uint8_t r = (uint8_t)((i * 53 + 11) & 255);
+        uint8_t g = (uint8_t)((i * 97 + 23) & 255);
+        uint8_t b = (uint8_t)((i * 29 + 41) & 255);
+        uint8_t a = 255;
+        D3D11_MAPPED_SUBRESOURCE m = {0};
+        if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            float vals[4] = { r / 255.0f, g / 255.0f, b / 255.0f, 1.0f };
+            memcpy(m.pData, vals, 16);
+            ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)cb, 0);
+        }
+        float clr[4] = { 0, 0, 0, 1 };
+        ID3D11DeviceContext_ClearRenderTargetView(ctx, rtv, clr);
+        ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &rtv, NULL);
+        ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
+        ID3D11DeviceContext_IASetPrimitiveTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ID3D11DeviceContext_VSSetShader(ctx, vs, NULL, 0);
+        ID3D11DeviceContext_PSSetShader(ctx, ps, NULL, 0);
+        ID3D11DeviceContext_PSSetConstantBuffers(ctx, 0, 1, &cb);
+        ID3D11DeviceContext_Draw(ctx, 3, 0);
+        ID3D11DeviceContext_ResolveSubresource(ctx, (ID3D11Resource *)resolved, 0, (ID3D11Resource *)msaa, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+        ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)st, (ID3D11Resource *)resolved);
+        D3D11_MAPPED_SUBRESOURCE mr = {0};
+        if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &mr))) {
+            const uint8_t *px = (const uint8_t *)mr.pData;
+            int dr = abs((int)px[0] - (int)r), dg = abs((int)px[1] - (int)g), db = abs((int)px[2] - (int)b), da = abs((int)px[3] - (int)a);
+            ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)st, 0);
+            if (dr <= 2 && dg <= 2 && db <= 2 && da <= 2) passed++;
+            else {
+                failed++;
+                if (failed <= 5) fprintf(stderr, "MSAA MISMATCH iter=%d exp=(%u,%u,%u,%u) got=(%u,%u,%u,%u)\n", i, r, g, b, a, px[0], px[1], px[2], px[3]);
+            }
+        } else failed++;
+    }
+    printf("KERNEL_RESULT mode=msaa_resolve iters=%d passed=%d failed=%d\n", iters, passed, failed);
+    fflush(stdout);
+    ID3D11Buffer_Release(cb);
+    ID3D11RenderTargetView_Release(rtv);
+    ID3D11Texture2D_Release(st);
+    ID3D11Texture2D_Release(resolved);
+    ID3D11Texture2D_Release(msaa);
+    ID3D11VertexShader_Release(vs);
+    ID3D11PixelShader_Release(ps);
+    return failed == 0 ? 0 : 1;
+}
+
 static int run_upload_stress(ID3D11Device *dev, ID3D11DeviceContext *ctx, int frames, int warmup, int updates, int buf_kb) {
     UINT bytes = (UINT)buf_kb * 1024u;
     uint8_t *src = (uint8_t *)malloc(bytes);
@@ -523,6 +607,7 @@ int main(int argc, char **argv) {
 
     int rc = 0;
     if (!strcmp(mode, "frag_vs_barrier")) rc = run_barrier_test(dev, ctx, pCompile, iters);
+    else if (!strcmp(mode, "msaa_resolve")) rc = run_msaa_resolve_test(dev, ctx, pCompile, iters);
     else if (!strcmp(mode, "upload_stress")) rc = run_upload_stress(dev, ctx, frames, warmup, updates, buf_kb);
     else rc = run_draw_stress(sc, dev, ctx, pCompile, frames, warmup, passes, draws, tex, updates, rt_size);
 

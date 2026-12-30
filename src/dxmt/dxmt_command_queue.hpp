@@ -179,6 +179,7 @@ private:
   std::atomic<uint64_t> last_gpu_duration_ns_{0};
   std::atomic<uint64_t> ewma_gpu_duration_ns_{0};
   std::atomic<uint64_t> last_gpu_end_ns_{0};
+  std::atomic<uint64_t> last_gpu_seq_{0};
 
   obj_handle_t completion_monitor_ = NULL_OBJECT_HANDLE;
   dxmt::thread encodeThread;
@@ -270,13 +271,15 @@ public:
   }
 
   void
-  PresentBoundary() {
+  PresentBoundary(bool wait_global_fence = true, clock::duration already_waited = {}) {
     statistics.compute(frame_count);
     frame_count++;
     statistics.at(frame_count).reset();
-    // After present N-th frame (N starts from 1), wait for (N - max_latency)-th frame to finish rendering 
     uint32_t lat = max_latency_.load(std::memory_order_acquire);
-    if (likely(frame_count > lat)) {
+    if (already_waited.count() > 0)
+      statistics.at(frame_count).present_latency_interval += already_waited;
+    // After present N-th frame (N starts from 1), wait for (N - max_latency)-th frame to finish rendering
+    if (wait_global_fence && likely(frame_count > lat)) {
       auto t0 = clock::now();
       frame_latency_fence_.wait(frame_count - lat);
       auto t1 = clock::now();
@@ -286,6 +289,7 @@ public:
   }
 
   uint32_t GetMaxLatency() { return max_latency_.load(std::memory_order_acquire); }
+  bool HasMaxLatencyConfigOverride() const { return max_latency_config_override_; }
 
   void SetMaxLatency(uint32_t value) {
     if (!max_latency_config_override_ && value >= 1 && value <= 16)
@@ -295,6 +299,7 @@ public:
   uint64_t LastGpuDurationNs() const { return last_gpu_duration_ns_.load(std::memory_order_relaxed); }
   uint64_t EwmaGpuDurationNs() const { return ewma_gpu_duration_ns_.load(std::memory_order_relaxed); }
   uint64_t LastGpuEndNs() const { return last_gpu_end_ns_.load(std::memory_order_relaxed); }
+  uint64_t LastGpuSeq() const { return last_gpu_seq_.load(std::memory_order_acquire); }
 
   void
   WaitCPUFence(uint64_t seq) {

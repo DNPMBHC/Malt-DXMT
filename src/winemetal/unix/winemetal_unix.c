@@ -974,8 +974,7 @@ build_render_pass_descriptor(const struct WMTRenderPassInfo *info, int continuat
     MTLStoreAction sa = (MTLStoreAction)info->colors[i].store_action;
     id<MTLTexture> rtex = (id<MTLTexture>)info->colors[i].resolve_texture;
     if (suppress_resolve && tex) {
-      if (sa == MTLStoreActionStoreAndMultisampleResolve)
-        sa = MTLStoreActionStore;
+      sa = MTLStoreActionStore;
       rtex = nil;
     }
     descriptor.colorAttachments[i].storeAction = sa;
@@ -1547,10 +1546,18 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
   return STATUS_SUCCESS;
 }
 
+struct mtl_use_resource_entry {
+  id<MTLResource> resource;
+  MTLResourceUsage usage;
+  MTLRenderStages stages;
+};
+
 struct mtl_render_state_shadow {
-  uint32_t vbuf_mask, fbuf_mask, mbuf_mask, obuf_mask, ftex_mask;
+  uint32_t vbuf_mask, fbuf_mask, fbytes_mask, mbuf_mask, obuf_mask, ftex_mask;
   id<MTLBuffer> vbuf[31], fbuf[31], mbuf[31], obuf[31];
   uint64_t voff[31], foff[31], moff[31], ooff[31];
+  const void *fbytes_ptr[31];
+  uint64_t fbytes_len[31];
   id<MTLTexture> ftex[31];
   id<MTLRenderPipelineState> pso;
   id<MTLDepthStencilState> dss;
@@ -1567,15 +1574,72 @@ struct mtl_render_state_shadow {
   float blend_r, blend_g, blend_b, blend_a;
   uint32_t vis_mode;
   uint64_t vis_offset;
+  uint8_t track_use_resources;
+  struct mtl_use_resource_entry use_res_inline[32];
+  struct mtl_use_resource_entry *use_res_heap;
+  uint32_t use_res_count;
+  uint32_t use_res_cap;
 };
 
 static void
+render_state_shadow_record_use_resource(
+    struct mtl_render_state_shadow *s, id<MTLResource> resource, MTLResourceUsage usage, MTLRenderStages stages
+) {
+  if (!s || !s->track_use_resources || !resource)
+    return;
+  struct mtl_use_resource_entry *arr = s->use_res_heap ? s->use_res_heap : s->use_res_inline;
+  for (uint32_t i = 0; i < s->use_res_count; i++) {
+    if (arr[i].resource == resource) {
+      arr[i].usage |= usage;
+      arr[i].stages |= stages;
+      return;
+    }
+  }
+  if (s->use_res_count < 32 && !s->use_res_heap) {
+    s->use_res_inline[s->use_res_count++] = (struct mtl_use_resource_entry){resource, usage, stages};
+    return;
+  }
+  if (!s->use_res_heap) {
+    uint32_t new_cap = 64;
+    struct mtl_use_resource_entry *heap = malloc(sizeof(*heap) * new_cap);
+    if (!heap)
+      return;
+    memcpy(heap, s->use_res_inline, sizeof(s->use_res_inline));
+    s->use_res_heap = heap;
+    s->use_res_cap = new_cap;
+  } else if (s->use_res_count >= s->use_res_cap) {
+    uint32_t new_cap = s->use_res_cap * 2;
+    struct mtl_use_resource_entry *heap = realloc(s->use_res_heap, sizeof(*heap) * new_cap);
+    if (!heap)
+      return;
+    s->use_res_heap = heap;
+    s->use_res_cap = new_cap;
+  }
+  s->use_res_heap[s->use_res_count++] = (struct mtl_use_resource_entry){resource, usage, stages};
+}
+
+static void
+render_state_shadow_free(struct mtl_render_state_shadow *s) {
+  if (s && s->use_res_heap) {
+    free(s->use_res_heap);
+    s->use_res_heap = NULL;
+    s->use_res_cap = 0;
+  }
+}
+
+static void
 replay_render_state_shadow(id<MTLRenderCommandEncoder> encoder, const struct mtl_render_state_shadow *s) {
+  const struct mtl_use_resource_entry *res_arr = s->use_res_heap ? s->use_res_heap : s->use_res_inline;
+  for (uint32_t i = 0; i < s->use_res_count; i++) {
+    [encoder useResource:res_arr[i].resource usage:res_arr[i].usage stages:res_arr[i].stages];
+  }
   for (uint32_t i = 0; i < 31; i++) {
     if (s->vbuf_mask & (1u << i))
       [encoder setVertexBuffer:s->vbuf[i] offset:s->voff[i] atIndex:i];
     if (s->fbuf_mask & (1u << i))
       [encoder setFragmentBuffer:s->fbuf[i] offset:s->foff[i] atIndex:i];
+    if (s->fbytes_mask & (1u << i))
+      [encoder setFragmentBytes:s->fbytes_ptr[i] length:(NSUInteger)s->fbytes_len[i] atIndex:i];
     if (s->mbuf_mask & (1u << i))
       [encoder setMeshBuffer:s->mbuf[i] offset:s->moff[i] atIndex:i];
     if (s->obuf_mask & (1u << i))
@@ -1666,6 +1730,9 @@ encode_render_commands_ex(
       [encoder useResource:(id<MTLResource>)body->resource
                      usage:(MTLResourceUsage)body->usage
                     stages:(MTLRenderStages)body->stages];
+      render_state_shadow_record_use_resource(
+          shadow, (id<MTLResource>)body->resource, (MTLResourceUsage)body->usage, (MTLRenderStages)body->stages
+      );
       break;
     }
     case WMTRenderCommandSetVertexBuffer: {
@@ -1690,6 +1757,7 @@ encode_render_commands_ex(
       [encoder setFragmentBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
       if (shadow && body->index < 31) {
         shadow->fbuf_mask |= (1u << body->index);
+        shadow->fbytes_mask &= ~(1u << body->index);
         shadow->fbuf[body->index] = (id<MTLBuffer>)body->buffer;
         shadow->foff[body->index] = body->offset;
       }
@@ -1738,7 +1806,14 @@ encode_render_commands_ex(
     }
     case WMTRenderCommandSetFragmentBytes: {
       struct wmtcmd_render_setbytes *body = (struct wmtcmd_render_setbytes *)next;
-      [encoder setFragmentBytes:WMT_HOSTPTR(body->bytes.ptr) length:body->length atIndex:body->index];
+      const void *ptr = WMT_HOSTPTR(body->bytes.ptr);
+      [encoder setFragmentBytes:ptr length:body->length atIndex:body->index];
+      if (shadow && body->index < 31) {
+        shadow->fbytes_mask |= (1u << body->index);
+        shadow->fbuf_mask &= ~(1u << body->index);
+        shadow->fbytes_ptr[body->index] = ptr;
+        shadow->fbytes_len[body->index] = body->length;
+      }
       break;
     }
     case WMTRenderCommandSetFragmentTexture: {
@@ -2149,6 +2224,7 @@ _MTLCommandBuffer_encodeBatch(void *obj) {
 
         struct mtl_render_state_shadow shadow;
         memset(&shadow, 0, sizeof(shadow));
+        shadow.track_use_resources = (splits > 0) ? 1 : 0;
         id<MTLBuffer> argbuf = (id<MTLBuffer>)p->argbuf;
         if (argbuf) {
           [encoder setVertexBuffer:argbuf offset:0 atIndex:SM50_BINDING_INDEX_VERTEX_BUFFER];
@@ -2202,6 +2278,7 @@ _MTLCommandBuffer_encodeBatch(void *obj) {
         }
         if (cmd_head)
           encode_render_commands_ex(cmdbuf, rinfo, &encoder, cmd_head, &shadow, splits);
+        render_state_shadow_free(&shadow);
         for (uint32_t f = 0; f < p->update_fences_frag_count; f++)
           [encoder updateFence:(id<MTLFence>)u_frag[f] afterStages:MTLRenderStageFragment];
         for (uint32_t f = 0; f < p->update_fences_pre_count; f++)
@@ -2375,10 +2452,13 @@ malt_find_or_alloc_telemetry_locked(uintptr_t layer_key, bool create) {
 
 static bool
 malt_layer_has_hud_active(CAMetalLayer *layer) {
-  const char *env = getenv("MTL_HUD_ENABLED");
-  bool env_on = env && env[0] && env[0] != '0';
+  static int env_on = -1;
+  if (env_on < 0) {
+    const char *env = getenv("MTL_HUD_ENABLED");
+    env_on = (env && env[0] && env[0] != '0') ? 1 : 0;
+  }
   if (!layer)
-    return env_on;
+    return env_on == 1;
   if (@available(macOS 13.0, *)) {
     NSDictionary *props = layer.developerHUDProperties;
     if (props) {
@@ -2390,7 +2470,7 @@ malt_layer_has_hud_active(CAMetalLayer *layer) {
       }
     }
   }
-  return env_on;
+  return env_on == 1;
 }
 
 static int
@@ -2521,6 +2601,7 @@ typedef struct {
   pthread_mutex_t lock;
   pthread_cond_t cond;
   bool stopped;
+  bool overflowed;
   uint32_t head;
   uint32_t tail;
   uint32_t count;
@@ -2594,10 +2675,11 @@ _MTLCommandBuffer_addCompletionMonitor(void *obj) {
         mon->tail = (mon->tail + 1) % MALT_COMPLETION_RING_CAP;
         mon->count++;
       } else {
-        /* Overwrite oldest only if ring overflows (should never happen with <= 32 chunks). */
+        /* Overwrite oldest only if ring overflows and flag overflow so waiter can fall back to status polling. */
         mon->ring[mon->tail] = rec;
         mon->tail = (mon->tail + 1) % MALT_COMPLETION_RING_CAP;
         mon->head = (mon->head + 1) % MALT_COMPLETION_RING_CAP;
+        mon->overflowed = true;
       }
       pthread_cond_broadcast(&mon->cond);
     }
@@ -2662,9 +2744,9 @@ _MTLResidencySet_updateBatch(void *obj) {
       return STATUS_SUCCESS;
     const obj_handle_t *add_h = WMT_HOSTPTR(params->add_handles.ptr);
     const obj_handle_t *rem_h = WMT_HOSTPTR(params->remove_handles.ptr);
-    id<MTLAllocation> stack_buf[128];
+    id<MTLAllocation> stack_buf[256];
     if (params->add_count > 0 && add_h) {
-      id<MTLAllocation> *arr = params->add_count <= 128 ? stack_buf : malloc(sizeof(id<MTLAllocation>) * params->add_count);
+      id<MTLAllocation> *arr = params->add_count <= 256 ? stack_buf : malloc(sizeof(id<MTLAllocation>) * params->add_count);
       uint32_t valid = 0;
       for (uint32_t i = 0; i < params->add_count; i++) {
         if (add_h[i])
@@ -2676,7 +2758,7 @@ _MTLResidencySet_updateBatch(void *obj) {
         free(arr);
     }
     if (params->remove_count > 0 && rem_h) {
-      id<MTLAllocation> *arr = params->remove_count <= 128 ? stack_buf : malloc(sizeof(id<MTLAllocation>) * params->remove_count);
+      id<MTLAllocation> *arr = params->remove_count <= 256 ? stack_buf : malloc(sizeof(id<MTLAllocation>) * params->remove_count);
       uint32_t valid = 0;
       for (uint32_t i = 0; i < params->remove_count; i++) {
         if (rem_h[i])
@@ -2716,6 +2798,10 @@ _WMTCompletionMonitor_wait(void *obj) {
     out[n++] = mon->ring[mon->head];
     mon->head = (mon->head + 1) % MALT_COMPLETION_RING_CAP;
     mon->count--;
+  }
+  if (n > 0 && mon->overflowed) {
+    out[0].reserved |= WMT_COMPLETION_FLAG_OVERFLOW;
+    mon->overflowed = false;
   }
   pthread_mutex_unlock(&mon->lock);
   params->ret_count = n;
@@ -3293,6 +3379,7 @@ _ReleaseMetalView(void *obj) {
     return STATUS_SUCCESS;
 
   bool should_release = true;
+  uintptr_t released_layer_key = 0;
   pthread_mutex_lock(&dxmt_metal_view_mutex);
   for (size_t i = 0; i < dxmt_metal_view_count; i++) {
     if (dxmt_metal_views[i].metal_view == view) {
@@ -3300,6 +3387,7 @@ _ReleaseMetalView(void *obj) {
         dxmt_metal_views[i].refcount--;
         should_release = false;
       } else {
+        released_layer_key = (uintptr_t)dxmt_metal_views[i].metal_layer;
         dxmt_metal_views[i] = dxmt_metal_views[--dxmt_metal_view_count];
       }
       break;
@@ -3309,6 +3397,17 @@ _ReleaseMetalView(void *obj) {
 
   if (!should_release)
     return STATUS_SUCCESS;
+
+  if (released_layer_key) {
+    pthread_mutex_lock(&malt_scanout_lock);
+    for (int i = 0; i < MALT_MAX_TELEMETRY_LAYERS; i++) {
+      if (malt_layer_telemetry[i].layer_key == released_layer_key) {
+        memset(&malt_layer_telemetry[i], 0, sizeof(malt_layer_telemetry[i]));
+        break;
+      }
+    }
+    pthread_mutex_unlock(&malt_scanout_lock);
+  }
 
   void (*pfn_macdrv_view_release_metal_view)(macdrv_metal_view v) = NULL;
 

@@ -2186,6 +2186,8 @@ struct WMTLayerPresentStats {
 
 STATIC_ASSERT(sizeof(WMTLayerPresentStats) == 64);
 
+#define WMT_COMPLETION_FLAG_OVERFLOW 1u
+
 struct WMTCompletionRecord {
   uint64_t seq;
   uint64_t gpu_start_ns;
