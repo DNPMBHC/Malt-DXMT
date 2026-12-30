@@ -361,6 +361,17 @@ Presenter::publishMailboxFrame(int slot, uint64_t seq, Rc<TextureAllocation> ext
   bool notify = false;
   {
     std::lock_guard<dxmt::mutex> lock(mailbox_mutex_);
+    if (is_external) {
+      for (auto &p : pending_main_external_) {
+        if (p.seq == seq) {
+          p.alloc = nullptr;
+          p.seq = 0;
+          if (pending_main_external_count_ > 0)
+            pending_main_external_count_--;
+          break;
+        }
+      }
+    }
     if (mailbox_stop_)
       return;
     if (is_external) {
@@ -404,6 +415,10 @@ Presenter::isExternalAllocationBusy(const TextureAllocation *alloc) {
   {
     std::lock_guard<dxmt::mutex> lock(mailbox_mutex_);
     reapCompletedPresentsLocked();
+    for (const auto &p : pending_main_external_) {
+      if (p.alloc.ptr() == alloc)
+        return true;
+    }
     if (mailbox_latest_external_alloc_.ptr() == alloc || mailbox_presenting_external_alloc_.ptr() == alloc)
       return true;
     for (const auto &entry : in_flight_external_) {
@@ -421,6 +436,10 @@ Presenter::isExternalAllocationBusy(const TextureAllocation *alloc) {
     advanceCachedDoneSeq(ev.signaledValue());
   std::lock_guard<dxmt::mutex> lock(mailbox_mutex_);
   reapCompletedPresentsLocked();
+  for (const auto &p : pending_main_external_) {
+    if (p.alloc.ptr() == alloc)
+      return true;
+  }
   if (mailbox_latest_external_alloc_.ptr() == alloc || mailbox_presenting_external_alloc_.ptr() == alloc)
     return true;
   for (const auto &entry : in_flight_external_) {
@@ -488,6 +507,11 @@ Presenter::shutdownMailbox() {
     ev.waitUntilSignaledValue(wait_seq, 2000);
   std::lock_guard<dxmt::mutex> lock(mailbox_mutex_);
   mailbox_presenting_external_alloc_ = nullptr;
+  for (auto &p : pending_main_external_) {
+    p.alloc = nullptr;
+    p.seq = 0;
+  }
+  pending_main_external_count_ = 0;
   for (auto &entry : in_flight_external_) {
     entry.alloc = nullptr;
     entry.done_seq = 0;
@@ -535,6 +559,8 @@ Presenter::presentThreadMain() {
     WMT::Reference<WMT::Texture> src_texture;
     WMT::Reference<WMT::CommandQueue> queue;
     WMT::Reference<WMT::SharedEvent> ev;
+    WMT::Reference<WMT::RenderPipelineState> blit_pso;
+    bool fb_only = false;
     uint64_t expected_w = 0, expected_h = 0;
     WMTPixelFormat expected_fmt = WMTPixelFormatInvalid;
     {
@@ -563,6 +589,8 @@ Presenter::presentThreadMain() {
       }
       queue = present_queue_;
       ev = present_event_;
+      blit_pso = present_blit_;
+      fb_only = layer_props_.framebuffer_only;
       expected_w = mailbox_width_;
       expected_h = mailbox_height_;
       expected_fmt = mailbox_format_;
@@ -613,14 +641,31 @@ Presenter::presentThreadMain() {
             dst_texture.height() == expected_h &&
             dst_texture.pixelFormat() == expected_fmt) {
           auto pcmd = queue.commandBuffer();
-          auto blit = pcmd.blitCommandEncoder();
-          struct wmtcmd_blit_copy_texture copy_cmd = {};
-          copy_cmd.type = WMTBlitCommandCopyTexture;
-          copy_cmd.next.set(nullptr);
-          copy_cmd.src = src_texture.handle;
-          copy_cmd.dst = dst_texture.handle;
-          MTLBlitCommandEncoder_encodeCommands(blit.handle, (const struct wmtcmd_base *)&copy_cmd);
-          blit.endEncoding();
+          bool use_render_copy = fb_only && blit_pso;
+          if (use_render_copy) {
+            WMTRenderPassInfo rinfo;
+            WMT::InitializeRenderPassInfo(rinfo);
+            rinfo.colors[0].load_action = WMTLoadActionDontCare;
+            rinfo.colors[0].store_action = WMTStoreActionStore;
+            rinfo.colors[0].texture = dst_texture;
+            auto renc = pcmd.renderCommandEncoder(rinfo);
+            DXMTPresentMetadata meta = {1.0f, 100.0f, 100.0f};
+            renc.setFragmentTexture(src_texture, 0);
+            renc.setFragmentBytes(&meta, sizeof(meta), 0);
+            renc.setRenderPipelineState(blit_pso);
+            renc.setViewport({0, 0, (double)expected_w, (double)expected_h, 0, 1});
+            renc.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
+            renc.endEncoding();
+          } else {
+            auto blit = pcmd.blitCommandEncoder();
+            struct wmtcmd_blit_copy_texture copy_cmd = {};
+            copy_cmd.type = WMTBlitCommandCopyTexture;
+            copy_cmd.next.set(nullptr);
+            copy_cmd.src = src_texture.handle;
+            copy_cmd.dst = dst_texture.handle;
+            MTLBlitCommandEncoder_encodeCommands(blit.handle, (const struct wmtcmd_base *)&copy_cmd);
+            blit.endEncoding();
+          }
           bool use_async_signal = !mailbox_sync_wait_ && ev;
           if (use_async_signal) {
             submitted_pseq = ++present_next_seq_;
@@ -848,10 +893,19 @@ Presenter::encodeCommands(
     {
       std::lock_guard<dxmt::mutex> lock(mailbox_mutex_);
       if (!mailbox_stop_ &&
+          pending_main_external_count_ < kMaxPendingMainExternal &&
           mailbox_width_ == (uint64_t)layer_props_.drawable_width &&
           mailbox_height_ == (uint64_t)layer_props_.drawable_height &&
           mailbox_format_ == layer_props_.pixel_format) {
-        seq = ++mailbox_next_seq_;
+        for (auto &p : pending_main_external_) {
+          if (!p.alloc) {
+            seq = ++mailbox_next_seq_;
+            p.alloc = backbuffer_alloc;
+            p.seq = seq;
+            pending_main_external_count_++;
+            break;
+          }
+        }
       }
     }
     if (seq > 0) {
@@ -890,7 +944,8 @@ Presenter::encodeCommands(
 
   bool can_fast_copy = mailbox_fast_copy_ &&
                        blit_wait_fences && blit_update_fences &&
-                       direct_compatible;
+                       direct_compatible &&
+                       (chosen_slot >= 0 || !layer_props_.framebuffer_only);
 
   if (can_fast_copy) {
     auto blit = cmdbuf.blitCommandEncoder();

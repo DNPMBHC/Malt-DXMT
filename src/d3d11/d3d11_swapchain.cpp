@@ -565,8 +565,11 @@ public:
       auto tex = backbuffer_->texture();
       auto base_alloc = tex->current();
       if (base_alloc) {
+        // Reserve main-queue pending(3) + mailbox latest(1) + present_queue in-flight(2) = up to 6 slots
+        // (cap at 5 above 1440p) for wait-free, tear-free zero-copy async mailbox without changing D3D11 BufferCount.
+        uint32_t zc_min_pool = ((uint64_t)desc_.Width * (uint64_t)desc_.Height > 2560ull * 1440ull) ? 5u : 6u;
         uint32_t pool_size = (presenter && presenter->isAsyncMailboxConfigured())
-                                 ? std::clamp(desc_.BufferCount, 3u, 4u)
+                                 ? std::clamp(desc_.BufferCount, zc_min_pool, 6u)
                                  : std::clamp(desc_.BufferCount, 2u, 4u);
         backbuffer_allocs_.reserve(pool_size);
         backbuffer_allocs_.push_back(Rc<TextureAllocation>(base_alloc));
@@ -1055,7 +1058,7 @@ public:
     auto state = presenter->synchronizeLayerProperties();
     uint64_t cur_pres_id = presentation_count_.fetch_add(1, std::memory_order_acq_rel) + 1;
     uint32_t cur_frame_lat = frame_latency_.load(std::memory_order_acquire);
-    bool enable_zc_alloc = multi_buffer_enabled_ && !upscaling;
+    bool enable_zc_alloc = multi_buffer_enabled_ && backbuffer_allocs_.size() >= 3 && !upscaling;
     CpuFence *sc_fence = frame_latency_fence_.get();
     HANDLE pres_sem = present_semaphore_;
 

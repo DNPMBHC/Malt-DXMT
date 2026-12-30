@@ -73,9 +73,9 @@ BufferAllocation::BufferAllocation(
 void
 BufferAllocation::free() {
   for (auto &v : cached_view_) {
-    if (v && v->resident_token) {
-      ResidencySetManager::scheduleRemove(v->resident_token, v->texture);
-      v->resident_token = 0;
+    if (v) {
+      if (uint64_t tok = v->resident_token.exchange(0, std::memory_order_acq_rel))
+        ResidencySetManager::scheduleRemove(tok, v->texture);
     }
   }
   if (uint64_t tok = resident_token()) {

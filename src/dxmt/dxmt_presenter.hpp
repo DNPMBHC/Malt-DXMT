@@ -179,6 +179,13 @@ private:
   int mailbox_presenting_slot_ = -1;
   Rc<TextureAllocation> mailbox_latest_external_alloc_;
   Rc<TextureAllocation> mailbox_presenting_external_alloc_;
+  struct PendingMainExternal {
+    Rc<TextureAllocation> alloc;
+    uint64_t seq = 0;
+  };
+  static constexpr size_t kMaxPendingMainExternal = 4;
+  std::array<PendingMainExternal, 4> pending_main_external_;
+  uint32_t pending_main_external_count_ = 0;
   std::array<InFlightExternalAlloc, kMailboxSlots> in_flight_external_;
   uint64_t mailbox_slot_seq_[kMailboxSlots] = {};
   uint64_t mailbox_slot_encoded_seq_[kMailboxSlots] = {};

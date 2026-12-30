@@ -95,7 +95,7 @@ public:
 
   WMT::Reference<WMT::Texture> texture;
   uint64_t gpuResourceID;
-  uint64_t resident_token = 0;
+  mutable std::atomic<uint64_t> resident_token{0};
   DXMT_RESOURCE_RESIDENCY_STATE residency{};
   TextureAllocation *allocation; // `TextureAllocation` holds strong reference to `TextureView`
   TextureViewKey key;

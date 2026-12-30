@@ -146,16 +146,16 @@ ResidencySetManager::ensureResident(Allocation *allocation, WMT::Resource resour
 }
 
 bool
-ResidencySetManager::ensureResourceResident(uint64_t &token_slot, WMT::Resource resource) {
+ResidencySetManager::ensureResourceResident(std::atomic<uint64_t> &token_slot, WMT::Resource resource) {
   if (!enabled() || resource.handle == NULL_OBJECT_HANDLE)
     return false;
-  if (token_slot == token_)
+  if (token_slot.load(std::memory_order_acquire) == token_)
     return true;
   std::lock_guard<std::mutex> lock(mutex_);
   if (!alive_.load(std::memory_order_relaxed))
     return false;
-  if (token_slot != token_) {
-    token_slot = token_;
+  if (token_slot.load(std::memory_order_relaxed) != token_) {
+    token_slot.store(token_, std::memory_order_release);
     pending_add_.emplace_back(resource);
     has_pending_.store(true, std::memory_order_release);
     if (trace_enabled_)

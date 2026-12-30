@@ -1627,6 +1627,8 @@ render_state_shadow_free(struct mtl_render_state_shadow *s) {
   }
 }
 
+static bool malt_present_trace_enabled(void);
+
 static void
 replay_render_state_shadow(id<MTLRenderCommandEncoder> encoder, const struct mtl_render_state_shadow *s) {
   const struct mtl_use_resource_entry *res_arr = s->use_res_heap ? s->use_res_heap : s->use_res_inline;
@@ -1670,8 +1672,17 @@ replay_render_state_shadow(id<MTLRenderCommandEncoder> encoder, const struct mtl
     [encoder setScissorRect:s->single_scissor];
   if (s->has_blend)
     [encoder setBlendColorRed:s->blend_r green:s->blend_g blue:s->blend_b alpha:s->blend_a];
-  if (s->has_vis)
+  if (s->has_vis && s->vis_mode == MTLVisibilityResultModeDisabled)
     [encoder setVisibilityResultMode:(MTLVisibilityResultMode)s->vis_mode offset:s->vis_offset];
+  else if (s->has_vis && s->vis_mode != MTLVisibilityResultModeDisabled) {
+    static int warned_vis_split = 0;
+    if (!warned_vis_split && malt_present_trace_enabled()) {
+      warned_vis_split = 1;
+      fprintf(stderr, "[dxmt-split] skipping duplicate visibilityResultMode replay across SplitPass to preserve offset=%llu\n",
+              (unsigned long long)s->vis_offset);
+      fflush(stderr);
+    }
+  }
 }
 
 static uint32_t

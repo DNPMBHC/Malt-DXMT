@@ -888,7 +888,7 @@ ArgumentEncodingContext::resolveRenderPassBarrier() {
   assert(encoder_current);
   assert(encoder_current->type == EncoderType::Render);
   auto &barrier_state = encoder_current->barrier_state;
-  if (barrier_state.barrierPreRasterAfterFragmentSet & ~intrapass_barrier_control_bits_) {
+  if ((barrier_state.barrierPreRasterAfterFragmentSet | barrier_state.barrierSet) & ~intrapass_barrier_control_bits_) {
     auto &cmd = encodeRenderCommand<wmtcmd_render_split_pass>();
     cmd.type = WMTRenderCommandSplitPass;
     cmd.fence = split_fences_[split_fence_cursor_++ & 3];
@@ -1332,7 +1332,17 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         assert(readbacks.visibility);
         render_pass_info.visibility_buffer = readbacks.visibility->visibility_result_heap;
       }
-      if (batch_encode_enabled_ && data->gs_arg_marshal_tasks.empty() && data->ts_arg_marshal_tasks.empty()) {
+      auto has_split_pass = [](wmtcmd_base *next) -> bool {
+        while (next) {
+          if (static_cast<WMTRenderCommandType>(next->type) == WMTRenderCommandSplitPass)
+            return true;
+          next = static_cast<wmtcmd_base *>(next->next.get());
+        }
+        return false;
+      };
+      bool has_gs_ts_tasks = !data->gs_arg_marshal_tasks.empty() || !data->ts_arg_marshal_tasks.empty();
+      bool needs_split = has_split_pass(reinterpret_cast<wmtcmd_base *>(&data->cmd_head));
+      if ((batch_encode_enabled_ || needs_split) && !has_gs_ts_tasks) {
         f_w_pre.clear(); f_w_frag.clear(); f_u_pre.clear(); f_u_frag.clear();
         if (wait_ts_fence && timestamp_fence_)
           f_w_pre.push_back(timestamp_fence_.handle);
@@ -1362,13 +1372,33 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         alloc_fences(f_w_frag, p.wait_fences_frag, p.wait_fences_frag_count);
         alloc_fences(f_u_pre, p.update_fences_pre, p.update_fences_pre_count);
         alloc_fences(f_u_frag, p.update_fences_frag, p.update_fences_frag_count);
-        batch.push_back(p);
-        deferred_destroy.push_back(data);
+        if (batch_encode_enabled_) {
+          batch.push_back(p);
+          deferred_destroy.push_back(data);
+        } else {
+          // Non-batch path with SplitPass: still run single-pass encodeBatch so SplitPass splits cleanly on Apple Silicon.
+          cmdbuf.encodeBatch(&p, 1);
+          data->~RenderEncoderData();
+        }
         break;
       }
       flush_batch();
       auto gpu_buffer_ = data->allocated_argbuf;
-      auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
+      WMTRenderPassInfo marshal_rp_info;
+      if (needs_split) {
+        marshal_rp_info = render_pass_info;
+        for (unsigned i = 0; i < std::size(marshal_rp_info.colors); i++) {
+          if (marshal_rp_info.colors[i].texture) {
+            marshal_rp_info.colors[i].store_action = WMTStoreActionStore;
+            marshal_rp_info.colors[i].resolve_texture = NULL_OBJECT_HANDLE;
+          }
+        }
+        if (marshal_rp_info.depth.texture)
+          marshal_rp_info.depth.store_action = WMTStoreActionStore;
+        if (marshal_rp_info.stencil.texture)
+          marshal_rp_info.stencil.store_action = WMTStoreActionStore;
+      }
+      auto encoder = cmdbuf.renderCommandEncoder(needs_split ? marshal_rp_info : render_pass_info);
       if (wait_ts_fence && timestamp_fence_)
         encoder.waitForFence(timestamp_fence_, WMTRenderStagePreRaster);
       data->fence_wait.forEach(
@@ -1453,17 +1483,50 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
             WMTRenderStageVertex | WMTRenderStageMesh | WMTRenderStageObject
         );
       }
-      encoder.encodeCommands(&data->cmd_head);
-      data->fence_update_vertex.forEach(
-          data->fence_update, // if a fence is updated at fragment, no need to update again pre-raster
-          [&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); },
-          [&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStagePreRaster); }
-      );
+      if (needs_split) {
+        WMT::Fence marshal_fence = split_fences_[split_fence_cursor_++ & 3];
+        encoder.updateFence(marshal_fence, WMTRenderStagePreRaster);
+        encoder.endEncoding();
+        for (unsigned i = 0; i < std::size(render_pass_info.colors); i++) {
+          if (render_pass_info.colors[i].texture)
+            render_pass_info.colors[i].load_action = WMTLoadActionLoad;
+        }
+        if (render_pass_info.depth.texture)
+          render_pass_info.depth.load_action = WMTLoadActionLoad;
+        if (render_pass_info.stencil.texture)
+          render_pass_info.stencil.load_action = WMTLoadActionLoad;
+        f_w_pre.clear(); f_u_pre.clear(); f_u_frag.clear();
+        f_w_pre.push_back(marshal_fence.handle);
+        data->fence_update_vertex.forEach(
+            data->fence_update,
+            [&](auto id) { f_u_frag.push_back(fence_pool_[id].handle); },
+            [&](auto id) { f_u_pre.push_back(fence_pool_[id].handle); }
+        );
+        WMTBatchPassDesc p{};
+        p.type = WMTBatchPassRender;
+        p.flags = (data->use_geometry ? WMTBatchFlagHasGeom : 0u) |
+                  (data->use_tessellation ? WMTBatchFlagHasTess : 0u) |
+                  (data->use_emulated_so ? WMTBatchFlagHasSO : 0u);
+        p.argbuf = data->allocated_argbuf.handle;
+        p.render_pass_info.set(rp_storage);
+        p.cmd_head.set(&data->cmd_head);
+        alloc_fences(f_w_pre, p.wait_fences_pre, p.wait_fences_pre_count);
+        alloc_fences(f_u_pre, p.update_fences_pre, p.update_fences_pre_count);
+        alloc_fences(f_u_frag, p.update_fences_frag, p.update_fences_frag_count);
+        cmdbuf.encodeBatch(&p, 1);
+      } else {
+        encoder.encodeCommands(&data->cmd_head);
+        data->fence_update_vertex.forEach(
+            data->fence_update, // if a fence is updated at fragment, no need to update again pre-raster
+            [&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); },
+            [&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStagePreRaster); }
+        );
+        encoder.endEncoding();
+      }
       active_chunk_fences.merge(data->fence_update_vertex);
       active_chunk_fences.merge(data->fence_update);
       pending_ts_wait.merge(data->fence_update_vertex);
       pending_ts_wait.merge(data->fence_update);
-      encoder.endEncoding();
       data->~RenderEncoderData();
       break;
     }
@@ -2014,10 +2077,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
 
       r1->depth.load_action = r0->depth.load_action;
       r1->depth.clear_depth = r0->depth.clear_depth;
-      r1->depth.store_action = r0->depth.store_action;
       r1->stencil.load_action = r0->stencil.load_action;
       r1->stencil.clear_stencil = r0->stencil.clear_stencil;
-      r1->stencil.store_action = r0->stencil.store_action;
 
       if ((void *)r0->cmd_tail != &r0->cmd_head) {
         r0->cmd_tail->next.set(r1->cmd_head.next.get());
@@ -2115,7 +2176,8 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
   if (r0->dsv_planar_flags & 1) {
     if (r0->depth.attachment != r1->depth.attachment)
       return false;
-    if (r0->depth.depth_plane != r1->depth.depth_plane)
+    if (r0->depth.level != r1->depth.level || r0->depth.slice != r1->depth.slice ||
+        r0->depth.depth_plane != r1->depth.depth_plane)
       return false;
     if (r0->dsv_readonly_flags & 1) {
       if (r1->depth.load_action == WMTLoadActionClear)
@@ -2130,7 +2192,8 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
   if (r0->dsv_planar_flags & 2) {
     if (r0->stencil.attachment != r1->stencil.attachment)
       return false;
-    if (r0->stencil.depth_plane != r1->stencil.depth_plane)
+    if (r0->stencil.level != r1->stencil.level || r0->stencil.slice != r1->stencil.slice ||
+        r0->stencil.depth_plane != r1->stencil.depth_plane)
       return false;
     if (r0->dsv_readonly_flags & 2) {
       if (r1->stencil.load_action == WMTLoadActionClear)
@@ -2147,7 +2210,7 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
     auto &a1 = r1->colors[i];
     if (a0.attachment != a1.attachment)
       return false;
-    if (a0.depth_plane != a1.depth_plane)
+    if (a0.level != a1.level || a0.slice != a1.slice || a0.depth_plane != a1.depth_plane)
       return false;
     if (!a0.attachment)
       continue;
