@@ -435,6 +435,15 @@ struct unixcall_mtldevice_newicb {
   obj_handle_t ret;
 };
 
+struct unixcall_completion_monitor_wait {
+  obj_handle_t monitor;
+  struct WMTMemoryPointer records;
+  uint32_t max_records;
+  uint32_t timeout_ms;
+  uint32_t ret_count;
+  uint32_t reserved;
+};
+
 #pragma pack(pop)
 
 #endif

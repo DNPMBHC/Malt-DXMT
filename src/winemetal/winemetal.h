@@ -1776,6 +1776,8 @@ struct WMTLayerProps {
   /* FineWine: the size of the layer on screen in display pixels; filled in by getProps only */
   double native_width;
   double native_height;
+  /* Malt: optional CAMetalLayer.maximumDrawableCount override (0 = unchanged, 2 or 3 = apply) */
+  uint32_t maximum_drawable_count;
 };
 
 WINEMETAL_API void MetalLayer_setProps(obj_handle_t layer, const struct WMTLayerProps *props);
@@ -2154,5 +2156,44 @@ WINEMETAL_API void MTLTexture_getBytes(
 /* FineWine: marks the calling thread as one that compiles the game's pipelines, so that the
  * pipeline states it makes count toward the overlay shown while shaders compile. */
 WINEMETAL_API void WMTSetShaderCompileThread(void);
+
+/* Malt: real per-layer scanout telemetry & event-driven command buffer completion monitor. */
+enum WMTLayerPresentFlags : uint32_t {
+  WMTLayerPresentFlagNone = 0,
+  WMTLayerPresentFlagHUDActive = 1 << 0,
+  WMTLayerPresentFlagFullscreen = 1 << 1,
+};
+
+struct WMTLayerPresentStats {
+  uint64_t presented_count;
+  uint64_t dropped_count;
+  uint64_t last_presented_time_ns;
+  uint64_t last_host_time_ns;
+  uint64_t last_interval_ns;
+  uint64_t ewma_interval_ns;
+  uint64_t last_latency_ns;
+  uint32_t screen_max_fps;
+  uint32_t flags;
+};
+
+STATIC_ASSERT(sizeof(WMTLayerPresentStats) == 64);
+
+struct WMTCompletionRecord {
+  uint64_t seq;
+  uint64_t gpu_start_ns;
+  uint64_t gpu_end_ns;
+  uint32_t status;
+  uint32_t reserved;
+};
+
+STATIC_ASSERT(sizeof(WMTCompletionRecord) == 32);
+
+WINEMETAL_API void MetalLayer_getPresentStats(obj_handle_t layer, struct WMTLayerPresentStats *stats);
+WINEMETAL_API obj_handle_t WMTCompletionMonitor_create(void);
+WINEMETAL_API void WMTCompletionMonitor_destroy(obj_handle_t monitor);
+WINEMETAL_API void MTLCommandBuffer_addCompletionMonitor(obj_handle_t cmdbuf, obj_handle_t monitor, uint64_t seq);
+WINEMETAL_API uint32_t WMTCompletionMonitor_wait(
+    obj_handle_t monitor, struct WMTCompletionRecord *records, uint32_t max_records, uint32_t timeout_ms
+);
 
 #endif

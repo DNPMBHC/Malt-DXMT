@@ -128,6 +128,8 @@ public:
   uint64_t signal_frame_latency_fence_;
   QueryReadbacks readback;
   uint64_t resource_initializer_event_id;
+  std::vector<Presenter::MailboxTicket> mailbox_tickets;
+  std::vector<PresentCompletion> present_completions;
 
 private:
   CommandQueue *queue;
@@ -147,6 +149,8 @@ public:
     readback = {};
     list_enc.reset();
     ref_tracker.clear();
+    mailbox_tickets.clear();
+    present_completions.clear();
     attached_cmdbuf = nullptr;
   }
 };
@@ -170,8 +174,13 @@ private:
   std::array<CommandChunk, kCommandChunkCount> chunks;
   uint64_t encoder_seq = 1;
   uint64_t frame_count = 0;
-  uint32_t max_latency_ = 3;
+  std::atomic<uint32_t> max_latency_{3};
+  bool max_latency_config_override_ = false;
+  std::atomic<uint64_t> last_gpu_duration_ns_{0};
+  std::atomic<uint64_t> ewma_gpu_duration_ns_{0};
+  std::atomic<uint64_t> last_gpu_end_ns_{0};
 
+  obj_handle_t completion_monitor_ = NULL_OBJECT_HANDLE;
   dxmt::thread encodeThread;
   dxmt::thread finishThread;
   WMT::Device device;
@@ -263,18 +272,26 @@ public:
     frame_count++;
     statistics.at(frame_count).reset();
     // After present N-th frame (N starts from 1), wait for (N - max_latency)-th frame to finish rendering 
-    if (likely(frame_count > max_latency_)) {
+    uint32_t lat = max_latency_.load(std::memory_order_acquire);
+    if (likely(frame_count > lat)) {
       auto t0 = clock::now();
-      frame_latency_fence_.wait(frame_count - max_latency_);
+      frame_latency_fence_.wait(frame_count - lat);
       auto t1 = clock::now();
       statistics.at(frame_count).present_latency_interval += (t1 - t0);
     }
-    statistics.at(frame_count).latency = max_latency_;
+    statistics.at(frame_count).latency = lat;
   }
 
-  uint32_t GetMaxLatency() { return max_latency_; }
+  uint32_t GetMaxLatency() { return max_latency_.load(std::memory_order_acquire); }
 
-  void SetMaxLatency(uint32_t value) { max_latency_ = value; };
+  void SetMaxLatency(uint32_t value) {
+    if (!max_latency_config_override_ && value >= 1 && value <= 16)
+      max_latency_.store(value, std::memory_order_release);
+  };
+
+  uint64_t LastGpuDurationNs() const { return last_gpu_duration_ns_.load(std::memory_order_relaxed); }
+  uint64_t EwmaGpuDurationNs() const { return ewma_gpu_duration_ns_.load(std::memory_order_relaxed); }
+  uint64_t LastGpuEndNs() const { return last_gpu_end_ns_.load(std::memory_order_relaxed); }
 
   void
   WaitCPUFence(uint64_t seq) {

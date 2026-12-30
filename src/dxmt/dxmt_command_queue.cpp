@@ -17,6 +17,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include "config/config.hpp"
 #include "dxmt_command_queue.hpp"
 #include "Metal.hpp"
 #include "dxmt_statistics.hpp"
@@ -34,6 +35,7 @@ CommandChunk::allocate_cpu_heap(size_t size, size_t alignment) {
 }
 
 CommandQueue::CommandQueue(WMT::Device device) :
+    completion_monitor_(WMTCompletionMonitor_create()),
     encodeThread([this]() { this->EncodingThread(); }),
     finishThread([this]() { this->WaitForFinishThread(); }),
     device(device),
@@ -62,6 +64,12 @@ CommandQueue::CommandQueue(WMT::Device device) :
   };
   event = device.newSharedEvent();
 
+  int max_lat_opt = Config::getInstance().getOption<int>("dxmt.maxFrameLatency", 0);
+  if (max_lat_opt >= 1 && max_lat_opt <= 8) {
+    max_latency_.store((uint32_t)max_lat_opt, std::memory_order_release);
+    max_latency_config_override_ = true;
+  }
+
   std::string env = env::getEnvVar("DXMT_CAPTURE_FRAME");
 
   if (!env.empty()) {
@@ -74,14 +82,17 @@ CommandQueue::CommandQueue(WMT::Device device) :
 
 CommandQueue::~CommandQueue() {
   TRACE("Destructing command queue");
-  stopped.store(true);
+  stopped.store(true, std::memory_order_release);
   ready_for_encode++;
   ready_for_encode.notify_one();
-  ready_for_commit++;
-  ready_for_commit.notify_one();
-  SharedEventListener_destroy(shared_event_listener);
   encodeThread.join();
+  ready_for_commit.notify_one();
   finishThread.join();
+  if (completion_monitor_) {
+    WMTCompletionMonitor_destroy(completion_monitor_);
+    completion_monitor_ = NULL_OBJECT_HANDLE;
+  }
+  SharedEventListener_destroy(shared_event_listener);
   for (unsigned i = 0; i < kCommandChunkCount; i++) {
     auto &chunk = chunks[i];
     chunk.reset();
@@ -158,6 +169,11 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
     cmdbuf.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
   }
   chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
+  chunk.mailbox_tickets = this->argument_encoding_ctx.takeMailboxTickets();
+  chunk.present_completions = this->argument_encoding_ctx.takePresentCompletions();
+  if (completion_monitor_) {
+    cmdbuf.addCompletionMonitor(completion_monitor_, seq);
+  }
   cmdbuf.commit();
 
   ready_for_commit.fetch_add(1, std::memory_order_release);
@@ -188,37 +204,92 @@ uint32_t
 CommandQueue::WaitForFinishThread() {
   env::setThreadName("dxmt-finish-thread");
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-  uint64_t internal_seq = 1;
-  while (!stopped.load()) {
-    ready_for_commit.wait(internal_seq, std::memory_order_acquire);
-    if (stopped.load())
-      break;
-    auto &chunk = chunks[internal_seq % kCommandChunkCount];
-    if (chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
-      chunk.attached_cmdbuf.waitUntilCompleted();
-    }
-    if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
+  uint64_t retire_seq = 1;
+  std::array<uint64_t, kCommandChunkCount> completed_seq = {};
+  std::array<uint32_t, kCommandChunkCount> completed_status = {};
+  std::array<WMTCompletionRecord, 16> batch = {};
+
+  auto complete_chunk_immediate = [](CommandChunk &chunk, uint32_t status) {
+    if (status == WMTCommandBufferStatusError) {
       ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
-    }
-    if (auto logs = chunk.attached_cmdbuf.logs()) {
-      for (auto &log : logs.elements()) {
-        ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
+    } else {
+      for (auto &ticket : chunk.mailbox_tickets) {
+        if (ticket.valid())
+          ticket.presenter->publishMailboxFrame(ticket.slot, ticket.seq, std::move(ticket.external_alloc));
       }
     }
+    chunk.mailbox_tickets.clear();
+    for (auto &pc : chunk.present_completions) {
+      if (pc.semaphore)
+        ReleaseSemaphore((HANDLE)pc.semaphore, 1, nullptr);
+      if (pc.swapchain_fence)
+        pc.swapchain_fence->signal(pc.swapchain_frame_id);
+    }
+    chunk.present_completions.clear();
+  };
 
-    if (chunk.signal_frame_latency_fence_ != ~0ull)
-      frame_latency_fence_.signal(chunk.signal_frame_latency_fence_);
+  auto retire_in_order = [&]() {
+    while (completed_seq[retire_seq % kCommandChunkCount] == retire_seq) {
+      auto &chunk = chunks[retire_seq % kCommandChunkCount];
+      if (chunk.attached_cmdbuf && chunk.attached_cmdbuf.logs()) {
+        for (auto &log : chunk.attached_cmdbuf.logs().elements()) {
+          ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
+        }
+      }
+      if (chunk.signal_frame_latency_fence_ != ~0ull)
+        frame_latency_fence_.signal(chunk.signal_frame_latency_fence_);
 
-    chunk.reset();
-    cpu_coherent.signal(internal_seq);
-    chunk_ongoing.fetch_sub(1, std::memory_order_release);
-    chunk_ongoing.notify_one();
+      chunk.reset();
+      cpu_coherent.signal(retire_seq);
+      chunk_ongoing.fetch_sub(1, std::memory_order_release);
+      chunk_ongoing.notify_one();
 
-    staging_allocator.free_blocks(internal_seq);
-    copy_temp_allocator.free_blocks(internal_seq);
-    argbuf_allocator.free_blocks(internal_seq);
+      staging_allocator.free_blocks(retire_seq);
+      copy_temp_allocator.free_blocks(retire_seq);
+      argbuf_allocator.free_blocks(retire_seq);
 
-    internal_seq++;
+      retire_seq++;
+    }
+  };
+
+  for (;;) {
+    uint64_t submitted = ready_for_commit.load(std::memory_order_acquire);
+    if (stopped.load(std::memory_order_acquire) && retire_seq >= submitted)
+      break;
+
+    if (completion_monitor_) {
+      uint32_t n = WMTCompletionMonitor_wait(completion_monitor_, batch.data(), (uint32_t)batch.size(), 20);
+      for (uint32_t i = 0; i < n; i++) {
+        const auto &rec = batch[i];
+        if (rec.seq < retire_seq)
+          continue;
+        if (rec.gpu_end_ns > rec.gpu_start_ns) {
+          uint64_t dur = rec.gpu_end_ns - rec.gpu_start_ns;
+          last_gpu_duration_ns_.store(dur, std::memory_order_relaxed);
+          last_gpu_end_ns_.store(rec.gpu_end_ns, std::memory_order_relaxed);
+          uint64_t prev = ewma_gpu_duration_ns_.load(std::memory_order_relaxed);
+          uint64_t next = prev == 0 ? dur : (prev * 7 + dur) / 8;
+          ewma_gpu_duration_ns_.store(next, std::memory_order_relaxed);
+        }
+        auto &chunk = chunks[rec.seq % kCommandChunkCount];
+        complete_chunk_immediate(chunk, rec.status);
+        completed_seq[rec.seq % kCommandChunkCount] = rec.seq;
+        completed_status[rec.seq % kCommandChunkCount] = rec.status;
+      }
+      retire_in_order();
+      (void)completed_status;
+    } else {
+      ready_for_commit.wait(retire_seq, std::memory_order_acquire);
+      if (stopped.load(std::memory_order_acquire) && retire_seq >= ready_for_commit.load(std::memory_order_acquire))
+        break;
+      auto &chunk = chunks[retire_seq % kCommandChunkCount];
+      if (chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled)
+        chunk.attached_cmdbuf.waitUntilCompleted();
+      uint32_t st = (uint32_t)chunk.attached_cmdbuf.status();
+      complete_chunk_immediate(chunk, st);
+      completed_seq[retire_seq % kCommandChunkCount] = retire_seq;
+      retire_in_order();
+    }
   }
   TRACE("finishing thread gracefully terminates");
   return 0;

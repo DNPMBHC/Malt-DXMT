@@ -246,10 +246,18 @@ struct ResolveEncoderData : EncoderData {
 
 class Presenter;
 
+struct PresentCompletion {
+  void *semaphore = nullptr;
+  CpuFence *swapchain_fence = nullptr;
+  uint64_t swapchain_frame_id = 0;
+};
+
 struct PresentData : EncoderData {
   WMT::Reference<WMT::Texture> backbuffer;
+  Rc<TextureAllocation> backbuffer_alloc;
   Rc<Presenter> presenter;
   double after;
+  bool allow_mailbox;
   DXMTPresentMetadata metadata;
 };
 
@@ -257,6 +265,10 @@ struct SpatialUpscaleData : EncoderData {
   WMT::Reference<WMT::Texture> backbuffer;
   WMT::Reference<WMT::Texture> upscaled;
   Rc<SpatialScaler> scaler;
+  Rc<Presenter> presenter;
+  DXMTPresentMetadata metadata;
+  double after = 0.0;
+  bool allow_mailbox = false;
 };
 
 struct SignalEventData : EncoderData {
@@ -665,9 +677,22 @@ public:
     return (new (allocate_cpu_heap(sizeof(T), alignof(T))) T());
   };
 
-  void present(Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata);
+  void present(
+      Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata,
+      bool allow_mailbox = false, bool allow_zerocopy_alloc = false
+  );
+
+  void addPresentCompletion(void *semaphore, CpuFence *swapchain_fence, uint64_t swapchain_frame_id);
+
+  std::vector<Presenter::MailboxTicket> takeMailboxTickets();
+  std::vector<PresentCompletion> takePresentCompletions();
 
   void upscale(Rc<Texture> &texture, Rc<Texture> &upscaled, Rc<SpatialScaler> &scaler);
+  void upscaleAndPresent(
+      Rc<Texture> &texture, Rc<Texture> &upscaled, Rc<SpatialScaler> &scaler,
+      Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata,
+      bool allow_mailbox = false
+  );
 
   void upscaleTemporal(
       Rc<Texture> &input, Rc<Texture> &output, Rc<Texture> &depth, Rc<Texture> &motion_vector, TextureViewKey mvViewId,
@@ -925,6 +950,9 @@ private:
   uint64_t barrier_index_ = 0;
 
   uint64_t intrapass_barrier_control_bits_ = 0;
+
+  std::vector<Presenter::MailboxTicket> pending_mailbox_tickets_;
+  std::vector<PresentCompletion> pending_present_completions_;
 
   CommandQueue& queue_;
 };

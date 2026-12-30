@@ -587,6 +587,11 @@ public:
   setColorSpace(WMTColorSpace colorspace) {
     return MetalLayer_setColorSpace(handle, colorspace);
   };
+
+  void
+  getPresentStats(WMTLayerPresentStats &stats) {
+    MetalLayer_getPresentStats(handle, &stats);
+  };
 };
 
 class FXTemporalScaler : public Object {
@@ -707,6 +712,11 @@ public:
   void
   presentDrawableAfterMinimumDuration(MetalDrawable drawable, double after) {
     MTLCommandBuffer_presentDrawableAfterMinimumDuration(handle, drawable, after);
+  }
+
+  void
+  addCompletionMonitor(obj_handle_t monitor, uint64_t seq) {
+    MTLCommandBuffer_addCompletionMonitor(handle, monitor, seq);
   }
 
   void

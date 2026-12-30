@@ -1,10 +1,17 @@
 #pragma once
 #include "Metal.hpp"
 #include "dxmt_command.hpp"
+#include "dxmt_pacer.hpp"
+#include "dxmt_texture.hpp"
 #include "rc/util_rc.hpp"
+#include "rc/util_rc_ptr.hpp"
+#include "thread.hpp"
 #include "util_cpu_fence.hpp"
 #include "winemetal.h"
+#include <array>
 #include <atomic>
+#include <cstdint>
+#include <functional>
 
 namespace dxmt {
 
@@ -25,9 +32,32 @@ struct DXMTGammaRamp {
 
 class Presenter : public RcObject {
 public:
+  static constexpr int kZeroCopyExternalSlot = -2;
+
+  struct MailboxTicket {
+    Rc<Presenter> presenter;
+    Rc<TextureAllocation> external_alloc;
+    int slot = -1;
+    uint64_t seq = 0;
+
+    bool
+    valid() const {
+      return presenter && (slot >= 0 || (slot == kZeroCopyExternalSlot && external_alloc));
+    }
+  };
+
+  struct MailboxStats {
+    uint64_t submitted = 0;
+    uint64_t presented = 0;
+    uint64_t dropped = 0;
+    uint64_t zerocopy = 0;
+    bool active = false;
+  };
+
   Presenter(
       WMT::Device device, WMT::MetalLayer layer, InternalCommandLibrary &lib, float scale_factor, uint8_t sample_count
   );
+  ~Presenter();
 
   bool changeLayerProperties(
       WMTPixelFormat format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count
@@ -39,6 +69,19 @@ public:
 
   void changeGammaRamp(const DXMTGammaRamp *gamma_ramp);
 
+  void setWindowVisible(bool visible);
+  PresentPolicyMode policyMode() const { return policy_mode_; }
+  bool isAsyncMailboxConfigured() const { return async_mailbox_configured_; }
+  bool tryAcquireMailboxForUpscale(
+      WMT::Texture src_hint, WMT::Texture &out_texture, MailboxTicket &out_ticket
+  );
+  void publishMailboxFrame(int slot, uint64_t seq, Rc<TextureAllocation> external_alloc = nullptr);
+  bool isExternalAllocationBusy(const TextureAllocation *alloc);
+  void drainMailbox();
+  void shutdownMailbox();
+  MailboxStats getMailboxStats() const;
+  WMTLayerPresentStats getPresentStats();
+
   class PresentState {
   public:
     DXMTPresentMetadata metadata;
@@ -49,7 +92,7 @@ public:
         frame_id(frame_id),
         presenter(presenter) {}
     PresentState(const PresentState &copy) = delete;
-    PresentState(PresentState &&move)  {
+    PresentState(PresentState &&move) {
       metadata = move.metadata;
       frame_id = move.frame_id;
       presenter = move.presenter;
@@ -68,11 +111,29 @@ public:
   WMT::MetalDrawable encodeCommands(
       WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
       std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
-      std::function<void(WMT::RenderCommandEncoder)> &&update_fences
+      std::function<void(WMT::RenderCommandEncoder)> &&update_fences,
+      bool allow_mailbox = false,
+      MailboxTicket *out_ticket = nullptr,
+      std::function<void(WMT::BlitCommandEncoder)> &&blit_wait_fences = {},
+      std::function<void(WMT::BlitCommandEncoder)> &&blit_update_fences = {},
+      Rc<TextureAllocation> backbuffer_alloc = nullptr
   );
 
 private:
+  static constexpr size_t kMailboxSlots = 4;
+  static constexpr uint64_t kMaxInFlightPresents = 2;
+
+  struct InFlightExternalAlloc {
+    Rc<TextureAllocation> alloc;
+    uint64_t done_seq = 0;
+  };
+
   void buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_ms, bool gamma_enable);
+  void startMailboxThreadIfNeeded();
+  bool ensureMailboxResourcesLocked();
+  void reapCompletedPresentsLocked(bool force_query);
+  bool acquireMailboxSlotLocked(WMT::Texture &out_texture, int &out_slot, uint64_t &out_seq);
+  void presentThreadMain();
 
   WMT::Device device_;
   WMT::MetalLayer layer_;
@@ -95,5 +156,47 @@ private:
   std::atomic_flag pso_valid = 0;
   uint64_t frame_requested_ = 0;
   CpuFence frame_presented_ = 0;
+
+  PresentPolicyMode policy_mode_ = PresentPolicyMode::Legacy;
+  bool async_mailbox_configured_ = false;
+  bool mailbox_fast_copy_ = false;
+  bool current_pso_is_hdr_ = false;
+  bool current_pso_gamma_enabled_ = false;
+  bool present_trace_ = false;
+  bool mailbox_sync_wait_ = false;
+  std::atomic<bool> mailbox_ready_{false};
+  std::atomic<bool> mailbox_shutdown_done_{false};
+  mutable dxmt::mutex mailbox_mutex_;
+  dxmt::condition_variable mailbox_cv_;
+  dxmt::condition_variable mailbox_done_cv_;
+  bool mailbox_stop_ = false;
+  bool mailbox_window_visible_ = true;
+  bool mailbox_latest_is_external_ = false;
+  int mailbox_latest_slot_ = -1;
+  int mailbox_presenting_slot_ = -1;
+  Rc<TextureAllocation> mailbox_latest_external_alloc_;
+  Rc<TextureAllocation> mailbox_presenting_external_alloc_;
+  std::array<InFlightExternalAlloc, kMailboxSlots> in_flight_external_;
+  uint64_t mailbox_slot_seq_[kMailboxSlots] = {};
+  uint64_t mailbox_slot_encoded_seq_[kMailboxSlots] = {};
+  uint64_t mailbox_slot_completed_seq_[kMailboxSlots] = {};
+  uint64_t mailbox_slot_present_seq_[kMailboxSlots] = {};
+  uint64_t mailbox_next_seq_ = 0;
+  uint64_t present_next_seq_ = 0;
+  uint64_t cached_present_done_seq_ = 0;
+  uint64_t mailbox_width_ = 0;
+  uint64_t mailbox_height_ = 0;
+  WMTPixelFormat mailbox_format_ = WMTPixelFormatInvalid;
+  std::array<WMT::Reference<WMT::Texture>, kMailboxSlots> mailbox_textures_;
+  WMT::Reference<WMT::CommandQueue> present_queue_;
+  WMT::Reference<WMT::SharedEvent> present_event_;
+  dxmt::thread present_thread_;
+  std::atomic<uint64_t> mailbox_submitted_count_{0};
+  std::atomic<uint64_t> mailbox_presented_count_{0};
+  std::atomic<uint64_t> mailbox_dropped_count_{0};
+  std::atomic<uint64_t> mailbox_zerocopy_count_{0};
+  bool mailbox_warned_mismatch_ = false;
+  bool mailbox_logged_direct_fx_ = false;
+  bool mailbox_logged_zerocopy_ = false;
 };
 } // namespace dxmt

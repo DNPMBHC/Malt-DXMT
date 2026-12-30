@@ -8,6 +8,7 @@
 #include "d3d11_context.hpp"
 #include "dxmt_context.hpp"
 #include "dxmt_hud_state.hpp"
+#include "dxmt_pacer.hpp"
 #include "dxmt_statistics.hpp"
 #include "dxmt_presenter.hpp"
 #include "log/log.hpp"
@@ -22,10 +23,12 @@
 #include "wsi_platform_win32.hpp"
 #include "wsi_window.hpp"
 #include "dxmt_info.hpp"
-#include "dxmt_presenter.hpp"
 #include <atomic>
 #include <cfloat>
+#include <chrono>
+#include <cstdio>
 #include <format>
+#include <vector>
 
 /**
 Ref: https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_3/nf-dxgi1_3-idxgiswapchain2-setmaximumframelatency
@@ -151,6 +154,7 @@ public:
     presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_,
                                  pDevice->GetDXMTDevice().queue().cmd_library,
                                  scale_factor, desc_.SampleDesc.Count));
+    pacer_.setMode(presenter->policyMode());
 
     frame_latency = kSwapchainLatency;
     present_semaphore_ = CreateSemaphore(nullptr, frame_latency,
@@ -173,6 +177,12 @@ public:
 
     preferred_max_frame_rate =
         Config::getInstance().getOption<int>("d3d11.preferredMaxFrameRate", 0);
+    int sync_opt = Config::getInstance().getOption<int>("dxgi.syncInterval", -1);
+    if (sync_opt >= 0 && sync_opt <= 4)
+      sync_interval_override_ = sync_opt;
+    auto trace_env = env::getEnvVar("DXMT_PRESENT_TRACE");
+    present_trace_ = !trace_env.empty() && trace_env[0] != '0';
+    trace_last_time_ = std::chrono::steady_clock::now();
     wsi::WsiMode current_mode;
     if (wsi::getCurrentDisplayMode(monitor_, &current_mode) &&
         current_mode.refreshRate.denominator != 0 &&
@@ -182,6 +192,16 @@ public:
     }
 
     handle_alt_tab_ = Config::getInstance().getOption<bool>("dxgi.handleAltTab", false);
+    if (present_trace_) {
+      std::fprintf(
+          stderr,
+          "[dxmt-present] SwapChain init: %ux%u fmt=%u buf=%u swapEffect=%u flags=0x%x hz=%.2f mode=%s syncOverride=%d maxFPS=%d mailbox=%d\n",
+          desc_.Width, desc_.Height, (unsigned)desc_.Format, desc_.BufferCount, (unsigned)desc_.SwapEffect,
+          desc_.Flags, init_refresh_rate_, PresentPolicyModeName(pacer_.mode()),
+          sync_interval_override_, preferred_max_frame_rate, (int)presenter->isAsyncMailboxConfigured()
+      );
+      std::fflush(stderr);
+    }
 
     hud.initialize(GetVersionDescriptionText(device_->GetDirectXVersion(), device_->GetFeatureLevel()));
 
@@ -212,6 +232,9 @@ public:
 
   ~MTLD3D11SwapChain() {
     device_context_->WaitUntilGPUIdle();
+    if (presenter)
+      presenter->shutdownMailbox();
+    backbuffer_allocs_.clear();
     WMT::ReleaseMetalView(native_view_);
     native_view_ = {};
     CloseHandle(present_semaphore_);
@@ -482,7 +505,13 @@ public:
 
   HRESULT
   ResizeBuffersBase(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format, UINT Flags) {
-    /* BufferCount ignored */
+    std::unique_lock<dxmt::mutex> sc_lock(mutex_);
+    device_context_->WaitUntilGPUIdle();
+    if (presenter)
+      presenter->drainMailbox();
+
+    if (BufferCount > 0)
+      desc_.BufferCount = BufferCount;
     if (Width == 0 || Height == 0) {
       wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
     } else {
@@ -494,6 +523,9 @@ public:
         desc_.Format = Format;
     }
 
+    backbuffer_allocs_.clear();
+    backbuffer_alloc_index_ = 0;
+    multi_buffer_enabled_ = false;
     backbuffer_ = nullptr;
     if (desc_.Width == 0 || desc_.Height == 0) {
       backbuffer_desc_.Width = 1;
@@ -519,6 +551,38 @@ public:
     // CreateDeviceTexture2D returns public reference, change to private one here
     backbuffer_->AddRefPrivate();
     backbuffer_->Release();
+
+    // Stage 2: Real multi-buffer TextureAllocation rotation pool for DISCARD/FLIP_DISCARD swapchains.
+    // Preserves D3D11 GetBuffer(0)/RTV handle stability via Texture::rename() while eliminating
+    // cross-frame write-after-read stalls and enabling zero-copy async mailbox publishing.
+    bool discard_semantics =
+        (desc_.SwapEffect == DXGI_SWAP_EFFECT_DISCARD || desc_.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD);
+    if (discard_semantics && desc_.SampleDesc.Count == 1 && desc_.Width > 0 && desc_.Height > 0 &&
+        backbuffer_ && backbuffer_->texture()) {
+      auto tex = backbuffer_->texture();
+      auto base_alloc = tex->current();
+      if (base_alloc) {
+        uint32_t pool_size = std::max<uint32_t>(std::clamp(desc_.BufferCount, 2u, 4u), 4u);
+        backbuffer_allocs_.reserve(pool_size);
+        backbuffer_allocs_.push_back(Rc<TextureAllocation>(base_alloc));
+        bool ok = true;
+        for (uint32_t i = 1; i < pool_size; i++) {
+          auto alloc = tex->allocate(base_alloc->flags());
+          if (!alloc) {
+            ok = false;
+            break;
+          }
+          backbuffer_allocs_.push_back(std::move(alloc));
+        }
+        if (ok && backbuffer_allocs_.size() >= 2) {
+          multi_buffer_enabled_ = true;
+          backbuffer_alloc_index_ = 0;
+        } else {
+          backbuffer_allocs_.clear();
+          multi_buffer_enabled_ = false;
+        }
+      }
+    }
 
     if constexpr (EnableMetalFX) {
       if (FAILED(CreateUpscaler()))
@@ -613,16 +677,39 @@ public:
    * picture is shown as it is. */
   HRESULT CreateUpscaler() {
     if constexpr (EnableMetalFX) {
-      upscaled_backbuffer_ = nullptr;
-      metalfx_scaler = nullptr;
-      if (fx_width_ == desc_.Width && fx_height_ == desc_.Height)
+      if (fx_width_ == desc_.Width && fx_height_ == desc_.Height) {
+        upscaled_backbuffer_ = nullptr;
+        metalfx_scaler = nullptr;
+        fx_cached_in_w_ = fx_cached_in_h_ = fx_cached_out_w_ = fx_cached_out_h_ = 0;
+        fx_cached_in_fmt_ = WMTPixelFormatInvalid;
         return S_OK;
+      }
       if (!backbuffer_)
         return S_OK;
+
+      WMTPixelFormat in_fmt = backbuffer_->texture()->pixelFormat();
+      /* Malt: reuse existing MetalFX spatial scaler & upscaled backbuffer when geometry and format
+       * are unchanged across ResizeBuffers calls, eliminating redundant pipeline rebuild hitches. */
+      if (metalfx_scaler.ptr() && upscaled_backbuffer_.ptr() &&
+          fx_cached_in_w_ == desc_.Width && fx_cached_in_h_ == desc_.Height &&
+          fx_cached_out_w_ == fx_width_ && fx_cached_out_h_ == fx_height_ &&
+          fx_cached_in_fmt_ == in_fmt) {
+        return S_OK;
+      }
+
+      upscaled_backbuffer_ = nullptr;
+      metalfx_scaler = nullptr;
+      fx_cached_in_w_ = fx_cached_in_h_ = fx_cached_out_w_ = fx_cached_out_h_ = 0;
+      fx_cached_in_fmt_ = WMTPixelFormatInvalid;
 
       D3D11_TEXTURE2D_DESC1 upscaled_desc_ = backbuffer_desc_;
       upscaled_desc_.Height = fx_height_;
       upscaled_desc_.Width = fx_width_;
+      bool matched_layer_fmt = false;
+      if (upscaled_desc_.Format == DXGI_FORMAT_R8G8B8A8_UNORM) {
+        upscaled_desc_.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        matched_layer_fmt = true;
+      }
       if (FAILED(dxmt::CreateDeviceTexture2D(
               device_, &upscaled_desc_, nullptr, reinterpret_cast<ID3D11Texture2D1 **>(&upscaled_backbuffer_)
           )))
@@ -633,11 +720,26 @@ public:
       info.input_width = desc_.Width;
       info.output_height = fx_height_;
       info.output_width = fx_width_;
-      info.color_format = backbuffer_->texture()->pixelFormat();
+      info.color_format = in_fmt;
       info.output_format = upscaled_backbuffer_->texture()->pixelFormat();
       metalfx_scaler = new SpatialScaler(device_->GetMTLDevice(), info);
-      if (metalfx_scaler->scaler().handle)
+      if (!metalfx_scaler->scaler().handle && matched_layer_fmt) {
+        upscaled_desc_.Format = backbuffer_desc_.Format;
+        if (SUCCEEDED(dxmt::CreateDeviceTexture2D(
+                device_, &upscaled_desc_, nullptr, reinterpret_cast<ID3D11Texture2D1 **>(&upscaled_backbuffer_)
+            ))) {
+          info.output_format = upscaled_backbuffer_->texture()->pixelFormat();
+          metalfx_scaler = new SpatialScaler(device_->GetMTLDevice(), info);
+        }
+      }
+      if (metalfx_scaler->scaler().handle) {
+        fx_cached_in_w_ = desc_.Width;
+        fx_cached_in_h_ = desc_.Height;
+        fx_cached_out_w_ = fx_width_;
+        fx_cached_out_h_ = fx_height_;
+        fx_cached_in_fmt_ = in_fmt;
         Logger::info(str::format("MetalFX spatial upscaling ", desc_.Width, "x", desc_.Height, " -> ", fx_width_, "x", fx_height_));
+      }
       if (!metalfx_scaler->scaler().handle) {
         /* MetalFX would not make a scaler for these sizes: show the picture as it is */
         WARN("MetalFX spatial scaler unavailable for ", desc_.Width, "x", desc_.Height, " -> ", fx_width_, "x", fx_height_);
@@ -742,13 +844,34 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   GetFrameStatistics(DXGI_FRAME_STATISTICS *stats) final {
-    DEBUG("DXGISwapChain::GetFrameStatistics: stub");
-    std::unique_lock<d3d11_device_mutex> lock(device_->mutex);
-    stats->PresentCount = presentation_count_;
-    stats->SyncRefreshCount = presentation_count_;
-    stats->PresentRefreshCount = presentation_count_;
-    stats->SyncGPUTime = {};
-    stats->SyncQPCTime = {};
+    if (!stats)
+      return E_POINTER;
+    WMTLayerPresentStats pst = presenter->getPresentStats();
+    LARGE_INTEGER qpc_now = {}, qpc_freq = {};
+    QueryPerformanceCounter(&qpc_now);
+    QueryPerformanceFrequency(&qpc_freq);
+
+    uint64_t pres_count = presentation_count_;
+    uint64_t refresh_count = pst.presented_count > 0 ? pst.presented_count : pres_count;
+    LONGLONG sync_qpc = qpc_now.QuadPart;
+    if (pst.last_presented_time_ns > 0 && pst.last_host_time_ns >= pst.last_presented_time_ns &&
+        qpc_freq.QuadPart > 0) {
+      uint64_t age_ns = pst.last_host_time_ns - pst.last_presented_time_ns;
+      if (age_ns < 10'000'000'000ull) {
+        LONGLONG age_qpc = (LONGLONG)(((double)age_ns * (double)qpc_freq.QuadPart) / 1e9);
+        sync_qpc = qpc_now.QuadPart > age_qpc ? (qpc_now.QuadPart - age_qpc) : 1;
+      }
+    }
+    if (sync_qpc < last_reported_sync_qpc_)
+      sync_qpc = last_reported_sync_qpc_;
+    last_reported_sync_qpc_ = sync_qpc;
+
+    uint64_t gpu_end_ns = device_->GetDXMTDevice().queue().LastGpuEndNs();
+    stats->PresentCount = (UINT)pres_count;
+    stats->PresentRefreshCount = (UINT)refresh_count;
+    stats->SyncRefreshCount = (UINT)refresh_count;
+    stats->SyncQPCTime.QuadPart = sync_qpc;
+    stats->SyncGPUTime.QuadPart = gpu_end_ns > 0 ? (LONGLONG)(gpu_end_ns / 100ull) : sync_qpc;
     return S_OK;
   };
 
@@ -800,37 +923,26 @@ public:
     return E_NOTIMPL;
   };
 
-  class SyncFrameState {
-    uint64_t frame_id_ = 0;
-    CpuFence *frame_latency_fence_ = nullptr;
-
-  public:
-    SyncFrameState() {}
-    SyncFrameState(uint64_t frame_id, CpuFence *frame_latency_fence)
-        : frame_id_(frame_id), frame_latency_fence_(frame_latency_fence) {}
-
-    SyncFrameState(const SyncFrameState &) = delete;
-    SyncFrameState(SyncFrameState &&move) {
-      frame_id_ = move.frame_id_;
-      frame_latency_fence_ = move.frame_latency_fence_;
-      move.frame_latency_fence_ = nullptr;
-    };
-    ~SyncFrameState() {
-      if (frame_latency_fence_) {
-        frame_latency_fence_->signal(frame_id_);
-        frame_latency_fence_ = nullptr;
+  void
+  rotateBackbufferOnEncodeThread(Rc<Texture> &backbuffer) {
+    if (!multi_buffer_enabled_ || backbuffer_allocs_.size() < 2)
+      return;
+    const size_t n = backbuffer_allocs_.size();
+    TextureAllocation *current = backbuffer->current();
+    uint32_t chosen = (backbuffer_alloc_index_ + 1) % (uint32_t)n;
+    for (size_t step = 1; step <= n; step++) {
+      uint32_t idx = (backbuffer_alloc_index_ + (uint32_t)step) % (uint32_t)n;
+      TextureAllocation *cand = backbuffer_allocs_[idx].ptr();
+      if (!cand || cand == current)
+        continue;
+      if (!presenter->isExternalAllocationBusy(cand)) {
+        chosen = idx;
+        break;
       }
     }
-  };
-
-  SyncFrameState SyncFrame(uint64_t current_frame_id) {
-    if (frame_latency_fence_) {
-      if (current_frame_id > frame_latency)
-        frame_latency_fence_->wait(current_frame_id - frame_latency);
-      return SyncFrameState(current_frame_id, frame_latency_fence_.get());
-    }
-    return SyncFrameState();
-  };
+    backbuffer_alloc_index_ = chosen;
+    backbuffer->rename(Rc<TextureAllocation>(backbuffer_allocs_[chosen]));
+  }
 
   DXMT_HOTPATCHABLE
   HRESULT
@@ -846,6 +958,7 @@ public:
 
     HRESULT hr = S_OK;
     bool window_minimized = wsi::isMinimized(hWnd);
+    presenter->setWindowVisible(!window_minimized);
     if ((window_minimized || desc_.Width == 0 || desc_.Height == 0)
         // MSDN: You will not receive DXGI_STATUS_OCCLUDED if you're using a flip model swap chain.
         && desc_.SwapEffect <= DXGI_SWAP_EFFECT_SEQUENTIAL)
@@ -860,24 +973,44 @@ public:
     if (should_exit_fs)
       SetFullscreenState(FALSE, nullptr);
 
-    std::unique_lock<d3d11_device_mutex> lock(device_->mutex);
+    // Stage 1: Perform display polling, MetalFX size check, and synchronizeLayerProperties()
+    // OUTSIDE d3d11_device_mutex so main-thread dispatch_sync / mailbox drain / PSO rebuild
+    // never stall D3D11 device threads or risk lock inversion with WaitUntilGPUIdle().
+    std::unique_lock<dxmt::mutex> sc_lock(mutex_);
 
-    device_context_->PrepareFlush();
+    auto &cmd_queue = device_->GetDXMTDevice().queue();
     if (hr == DXGI_STATUS_OCCLUDED) {
-      // flush commands without presenting
+      std::unique_lock<d3d11_device_mutex> dev_lock(device_->mutex);
+      device_context_->PrepareFlush();
       device_context_->Commit();
       return hr;
     }
 
-    double vsync_duration =
-        std::max(SyncInterval * 1.0 /
-                     (preferred_max_frame_rate ? preferred_max_frame_rate
-                                               : init_refresh_rate_),
-                 preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0);
+    UINT effective_sync = sync_interval_override_ >= 0 ? (UINT)sync_interval_override_ : SyncInterval;
+    WMTLayerPresentStats pstats = presenter->getPresentStats();
+    if (pstats.screen_max_fps >= 24 && pstats.screen_max_fps <= 480) {
+      init_refresh_rate_ = (double)pstats.screen_max_fps;
+    } else if (preferred_max_frame_rate == 0 && (presentation_count_ % 30 == 0)) {
+      HMONITOR current_monitor = wsi::getWindowMonitor(hWnd);
+      if (current_monitor)
+        monitor_ = current_monitor;
+      wsi::WsiMode current_mode;
+      if (wsi::getCurrentDisplayMode(monitor_, &current_mode) &&
+          current_mode.refreshRate.denominator != 0 &&
+          current_mode.refreshRate.numerator != 0) {
+        init_refresh_rate_ = (double)current_mode.refreshRate.numerator /
+                             (double)current_mode.refreshRate.denominator;
+      }
+    }
 
-    auto &cmd_queue = device_->GetDXMTDevice().queue();
-    auto chunk = cmd_queue.CurrentChunk();
-    chunk->signal_frame_latency_fence_ = cmd_queue.CurrentFrameSeq();
+    pacer_.recordGpuDurationNs(cmd_queue.LastGpuDurationNs());
+    PresentDecision decision = pacer_.decide(
+        effective_sync, init_refresh_rate_, preferred_max_frame_rate, presenter->isAsyncMailboxConfigured()
+    );
+    double vsync_duration = decision.after_minimum_duration_s;
+    bool allow_mailbox = decision.allow_mailbox;
+    last_pacer_divider_ = decision.active_divider;
+
     if (target_) {
       auto output = static_cast<MTLDXGIOutput *>(target_.ptr());
       presenter->changeGammaRamp(output->GetGammaRamp());
@@ -887,40 +1020,91 @@ public:
       RecheckUpscaledSize();
       upscaling = metalfx_scaler.ptr() != nullptr && upscaled_backbuffer_.ptr() != nullptr;
     }
-    if constexpr (EnableMetalFX) {
-      if (upscaling)
-      chunk->emitcc([
-        this, vsync_duration, backbuffer = backbuffer_->texture(),
-        sync_state = SyncFrame(++presentation_count_),
-        upscaled = upscaled_backbuffer_->texture(),
-        scaler = this->metalfx_scaler, state = presenter->synchronizeLayerProperties()
-      ](ArgumentEncodingContext &ctx) mutable {
-        auto &scaler_info = ctx.currentFrameStatistics().last_scaler_info;
-        scaler_info.type = ScalerType::Spatial;
-        scaler_info.input_width = backbuffer->width();
-        scaler_info.input_height = backbuffer->height();
-        scaler_info.output_width = upscaled->width();
-        scaler_info.output_height = upscaled->height();
-        ctx.upscale(backbuffer, upscaled, scaler);
-        ctx.present(upscaled, presenter, vsync_duration, state.metadata);
-        ReleaseSemaphore(present_semaphore_, 1, nullptr);
-        this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
-      });
-    }
-    if (!upscaling) {
-      chunk->emitcc([
-        this, vsync_duration, state = presenter->synchronizeLayerProperties(),
-        sync_state = SyncFrame(++presentation_count_),
-        backbuffer = backbuffer_->texture()
-      ](ArgumentEncodingContext &ctx) mutable {
-        ctx.present(backbuffer, presenter, vsync_duration, state.metadata);
-        ReleaseSemaphore(present_semaphore_, 1, nullptr);
-        this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
-      });
-    }
-    device_context_->Commit();
 
-    lock.unlock(); // since PresentBoundary() will and should only stall current thread
+    auto state = presenter->synchronizeLayerProperties();
+    uint64_t cur_pres_id = ++presentation_count_;
+    bool enable_zc_alloc = multi_buffer_enabled_ && !upscaling;
+    CpuFence *sc_fence = frame_latency_fence_.get();
+    HANDLE pres_sem = present_semaphore_;
+
+    {
+      std::unique_lock<d3d11_device_mutex> dev_lock(device_->mutex);
+      device_context_->PrepareFlush();
+      auto chunk = cmd_queue.CurrentChunk();
+      chunk->signal_frame_latency_fence_ = cmd_queue.CurrentFrameSeq();
+      if constexpr (EnableMetalFX) {
+        if (upscaling)
+          chunk->emitcc([
+            this, vsync_duration, allow_mailbox, cur_pres_id, sc_fence, pres_sem,
+            backbuffer = backbuffer_->texture(),
+            upscaled = upscaled_backbuffer_->texture(),
+            scaler = this->metalfx_scaler, state = std::move(state)
+          ](ArgumentEncodingContext &ctx) mutable {
+            auto &scaler_info = ctx.currentFrameStatistics().last_scaler_info;
+            scaler_info.type = ScalerType::Spatial;
+            scaler_info.input_width = backbuffer->width();
+            scaler_info.input_height = backbuffer->height();
+            scaler_info.output_width = upscaled->width();
+            scaler_info.output_height = upscaled->height();
+            ctx.upscaleAndPresent(
+                backbuffer, upscaled, scaler, presenter, vsync_duration, state.metadata, allow_mailbox
+            );
+            this->rotateBackbufferOnEncodeThread(backbuffer);
+            ctx.addPresentCompletion(pres_sem, sc_fence, cur_pres_id);
+            this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
+          });
+      }
+      if (!upscaling) {
+        chunk->emitcc([
+          this, vsync_duration, allow_mailbox, enable_zc_alloc, cur_pres_id, sc_fence, pres_sem,
+          state = std::move(state), backbuffer = backbuffer_->texture()
+        ](ArgumentEncodingContext &ctx) mutable {
+          ctx.present(backbuffer, presenter, vsync_duration, state.metadata, allow_mailbox, enable_zc_alloc);
+          this->rotateBackbufferOnEncodeThread(backbuffer);
+          ctx.addPresentCompletion(pres_sem, sc_fence, cur_pres_id);
+          this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
+        });
+      }
+      device_context_->Commit();
+    }
+
+    if (present_trace_ && (++trace_frame_count_ % 120 == 0)) {
+      auto now = std::chrono::steady_clock::now();
+      double elapsed_s = std::chrono::duration<double>(now - trace_last_time_).count();
+      trace_last_time_ = now;
+      auto &avg = cmd_queue.statistics.average();
+      auto mb = presenter->getMailboxStats();
+      uint64_t dp = mb.presented - trace_last_presented_;
+      uint64_t ds = mb.submitted - trace_last_submitted_;
+      uint64_t dd = mb.dropped - trace_last_dropped_;
+      uint64_t dz = mb.zerocopy - trace_last_zerocopy_;
+      trace_last_presented_ = mb.presented;
+      trace_last_submitted_ = mb.submitted;
+      trace_last_dropped_ = mb.dropped;
+      trace_last_zerocopy_ = mb.zerocopy;
+      double submit_fps = elapsed_s > 0.0 ? (120.0 / elapsed_s) : 0.0;
+      double present_fps = (elapsed_s > 0.0 && allow_mailbox && mb.active) ? (dp / elapsed_s) : submit_fps;
+      double raw_enc_ms = (avg.encode_prepare_interval + avg.encode_flush_interval).count() / 1000000.0;
+      double blk_ms = avg.drawable_blocking_interval.count() / 1000000.0;
+      double pure_enc_ms = std::max(0.0, raw_enc_ms - blk_ms);
+      std::fprintf(
+          stderr,
+          "[dxmt-present] f=%lu mode=%s div=%u rawSync=%u effSync=%u vsync=%.2fms hz=%.1f submitFPS=%.1f presentFPS=%.1f drawableBlk=%.2fms presentWait=%.2fms encMs=%.2f gpuMs=%.2f p95Gpu=%.2f cb=%u rp=%u maxLat=%u mbActive=%d mbSub=%llu mbPres=%llu mbDrop=%llu mbZC=%llu\n",
+          (unsigned long)presentation_count_, PresentPolicyModeName(pacer_.mode()), last_pacer_divider_,
+          SyncInterval, effective_sync, vsync_duration * 1000.0, init_refresh_rate_, submit_fps, present_fps,
+          blk_ms, avg.present_latency_interval.count() / 1000000.0, pure_enc_ms,
+          decision.ewma_gpu_ms, decision.p95_gpu_ms,
+          avg.command_buffer_count, avg.render_pass_count,
+          cmd_queue.GetMaxLatency(), (int)(allow_mailbox && mb.active),
+          (unsigned long long)ds, (unsigned long long)dp, (unsigned long long)dd, (unsigned long long)dz
+      );
+      std::fflush(stderr);
+    }
+
+    sc_lock.unlock();
+
+    if (sc_fence && cur_pres_id > frame_latency)
+      sc_fence->wait(cur_pres_id - frame_latency);
 
     cmd_queue.PresentBoundary();
 
@@ -1075,6 +1259,7 @@ public:
                        nullptr);
     }
     frame_latency = max_latency;
+    device_->GetDXMTDevice().queue().SetMaxLatency(max_latency);
 
     return S_OK;
   };
@@ -1182,6 +1367,9 @@ private:
   D3D11_TEXTURE2D_DESC1 backbuffer_desc_;
   IMTLD3D11DeviceContext* device_context_;
   Com<D3D11ResourceCommon, false> backbuffer_;
+  std::vector<Rc<TextureAllocation>> backbuffer_allocs_;
+  uint32_t backbuffer_alloc_index_ = 0;
+  bool multi_buffer_enabled_ = false;
   HANDLE present_semaphore_;
   std::unique_ptr<CpuFence> frame_latency_fence_;
   HWND hWnd;
@@ -1192,6 +1380,17 @@ private:
   DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   double init_refresh_rate_ = DBL_MAX;
   int preferred_max_frame_rate = 0;
+  int sync_interval_override_ = -1;
+  bool present_trace_ = false;
+  uint64_t trace_frame_count_ = 0;
+  uint64_t trace_last_presented_ = 0;
+  uint64_t trace_last_submitted_ = 0;
+  uint64_t trace_last_dropped_ = 0;
+  uint64_t trace_last_zerocopy_ = 0;
+  uint32_t last_pacer_divider_ = 0;
+  LONGLONG last_reported_sync_qpc_ = 0;
+  std::chrono::steady_clock::time_point trace_last_time_;
+  AdaptiveFramePacer pacer_;
   HUDState hud;
   Rc<Presenter> presenter;
   ModeSetGuard modeset_guard_;
@@ -1205,6 +1404,9 @@ private:
   /* FineWine: see ChooseUpscaledSize() */
   bool fx_fixed_ = false;
   uint32_t fx_width_ = 0, fx_height_ = 0, fx_recheck_ = 0;
+  uint32_t fx_cached_in_w_ = 0, fx_cached_in_h_ = 0;
+  uint32_t fx_cached_out_w_ = 0, fx_cached_out_h_ = 0;
+  WMTPixelFormat fx_cached_in_fmt_ = WMTPixelFormatInvalid;
 };
 
 HRESULT

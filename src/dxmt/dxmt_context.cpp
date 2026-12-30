@@ -530,7 +530,10 @@ ArgumentEncodingContext::resolveTexture(
 };
 
 void
-ArgumentEncodingContext::present(Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata) {
+ArgumentEncodingContext::present(
+    Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata,
+    bool allow_mailbox, bool allow_zerocopy_alloc
+) {
   assert(!encoder_current);
   auto encoder_info = allocate<PresentData>();
   encoder_info->type = EncoderType::Present;
@@ -539,11 +542,36 @@ ArgumentEncodingContext::present(Rc<Texture> &texture, Rc<Presenter> &presenter,
   encoder_info->fence_update = {encoder_info->id};
   encoder_info->presenter = presenter;
   encoder_info->after = after;
+  encoder_info->allow_mailbox = allow_mailbox;
   encoder_info->metadata = metadata;
 
   encoder_current = encoder_info;
-  encoder_info->backbuffer = access(texture, texture->fullView, ResourceAccess::Read).texture;
+  auto &view = access(texture, texture->fullView, ResourceAccess::Read);
+  encoder_info->backbuffer = view.texture;
+  if (allow_zerocopy_alloc)
+    encoder_info->backbuffer_alloc = view.allocation;
   endPass();
+}
+
+void
+ArgumentEncodingContext::addPresentCompletion(void *semaphore, CpuFence *swapchain_fence, uint64_t swapchain_frame_id) {
+  pending_present_completions_.push_back({semaphore, swapchain_fence, swapchain_frame_id});
+}
+
+std::vector<Presenter::MailboxTicket>
+ArgumentEncodingContext::takeMailboxTickets() {
+  std::vector<Presenter::MailboxTicket> out;
+  if (!pending_mailbox_tickets_.empty())
+    out.swap(pending_mailbox_tickets_);
+  return out;
+}
+
+std::vector<PresentCompletion>
+ArgumentEncodingContext::takePresentCompletions() {
+  std::vector<PresentCompletion> out;
+  if (!pending_present_completions_.empty())
+    out.swap(pending_present_completions_);
+  return out;
 }
 
 void
@@ -555,6 +583,30 @@ ArgumentEncodingContext::upscale(Rc<Texture> &texture, Rc<Texture> &upscaled, Rc
   encoder_info->fence_wait = {};
   encoder_info->fence_update = {encoder_info->id};
   encoder_info->scaler = scaler;
+
+  encoder_current = encoder_info;
+  encoder_info->backbuffer = access(texture, texture->fullView, ResourceAccess::Read).texture;
+  encoder_info->upscaled = access(upscaled, upscaled->fullView, ResourceAccess::Write).texture;
+  endPass();
+}
+
+void
+ArgumentEncodingContext::upscaleAndPresent(
+    Rc<Texture> &texture, Rc<Texture> &upscaled, Rc<SpatialScaler> &scaler,
+    Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata,
+    bool allow_mailbox
+) {
+  assert(!encoder_current);
+  auto encoder_info = allocate<SpatialUpscaleData>();
+  encoder_info->type = EncoderType::SpatialUpscale;
+  encoder_info->id = nextEncoderId();
+  encoder_info->fence_wait = {};
+  encoder_info->fence_update = {encoder_info->id};
+  encoder_info->scaler = scaler;
+  encoder_info->presenter = presenter;
+  encoder_info->after = after;
+  encoder_info->metadata = metadata;
+  encoder_info->allow_mailbox = allow_mailbox;
 
   encoder_current = encoder_info;
   encoder_info->backbuffer = access(texture, texture->fullView, ResourceAccess::Read).texture;
@@ -1087,6 +1139,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::Present: {
       auto data = static_cast<PresentData *>(current);
       auto t0 = clock::now();
+      Presenter::MailboxTicket ticket;
       auto drawable = data->presenter->encodeCommands(
           cmdbuf, data->backbuffer, data->metadata,
           [&](WMT::RenderCommandEncoder encoder) {
@@ -1094,14 +1147,27 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           },
           [&](WMT::RenderCommandEncoder encoder) {
             data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
-          }
+          },
+          data->allow_mailbox, &ticket,
+          [&](WMT::BlitCommandEncoder encoder) {
+            data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
+          },
+          [&](WMT::BlitCommandEncoder encoder) {
+            data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id]); });
+          },
+          std::move(data->backbuffer_alloc)
       );
       auto t1 = clock::now();
       currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
-      if (data->after > 0)
-        cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
-      else
-        cmdbuf.presentDrawable(drawable);
+      if (ticket.slot >= 0 || (ticket.slot == Presenter::kZeroCopyExternalSlot && ticket.external_alloc)) {
+        ticket.presenter = data->presenter;
+        pending_mailbox_tickets_.push_back(std::move(ticket));
+      } else if (drawable.handle) {
+        if (data->after > 0)
+          cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
+        else
+          cmdbuf.presentDrawable(drawable);
+      }
       data->~PresentData();
       break;
     }
@@ -1163,19 +1229,62 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::SpatialUpscale: {
       auto data = static_cast<SpatialUpscaleData *>(current);
 
+      WMT::Texture direct_mailbox_tex{NULL_OBJECT_HANDLE};
+      Presenter::MailboxTicket direct_ticket;
+      bool used_direct_mailbox = false;
+      if (data->presenter && data->allow_mailbox) {
+        used_direct_mailbox =
+            data->presenter->tryAcquireMailboxForUpscale(data->upscaled, direct_mailbox_tex, direct_ticket);
+      }
+
       auto begin_scaler = cmdbuf.blitCommandEncoder();
       begin_scaler.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
       data->fence_wait.forEach([&](auto id) { begin_scaler.waitForFence(fence_pool_[id]); });
       begin_scaler.updateFence(data->scaler->fence());
       begin_scaler.endEncoding();
 
-      cmdbuf.encodeSpatialScale(data->scaler->scaler(), data->backbuffer, data->upscaled, data->scaler->fence());
+      cmdbuf.encodeSpatialScale(
+          data->scaler->scaler(), data->backbuffer,
+          used_direct_mailbox ? direct_mailbox_tex : data->upscaled,
+          data->scaler->fence()
+      );
 
       auto end_scaler = cmdbuf.blitCommandEncoder();
       end_scaler.waitForFence(data->scaler->fence());
       end_scaler.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
       data->fence_update.forEach([&](auto id) { end_scaler.updateFence(fence_pool_[id]); });
       end_scaler.endEncoding();
+
+      if (used_direct_mailbox) {
+        direct_ticket.presenter = data->presenter;
+        pending_mailbox_tickets_.push_back(std::move(direct_ticket));
+      } else if (data->presenter) {
+        auto t0 = clock::now();
+        Presenter::MailboxTicket ticket;
+        auto drawable = data->presenter->encodeCommands(
+            cmdbuf, data->upscaled, data->metadata,
+            [&](WMT::RenderCommandEncoder encoder) {
+              data->fence_update.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
+            },
+            [](WMT::RenderCommandEncoder) {},
+            data->allow_mailbox, &ticket,
+            [&](WMT::BlitCommandEncoder encoder) {
+              data->fence_update.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
+            },
+            [](WMT::BlitCommandEncoder) {}
+        );
+        auto t1 = clock::now();
+        currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
+        if (ticket.slot >= 0) {
+          ticket.presenter = data->presenter;
+          pending_mailbox_tickets_.push_back(std::move(ticket));
+        } else if (drawable.handle) {
+          if (data->after > 0)
+            cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
+          else
+            cmdbuf.presentDrawable(drawable);
+        }
+      }
 
       data->~SpatialUpscaleData();
       break;

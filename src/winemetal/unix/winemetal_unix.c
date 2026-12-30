@@ -1941,17 +1941,343 @@ _MTLBuffer_didModifyRange(void *obj) {
   return STATUS_SUCCESS;
 }
 
+static bool
+malt_present_trace_enabled(void) {
+  static int state = -1;
+  if (state < 0) {
+    const char *env = getenv("DXMT_PRESENT_TRACE");
+    state = (env && env[0] && env[0] != '0') ? 1 : 0;
+  }
+  return state == 1;
+}
+
+#define MALT_MAX_TELEMETRY_LAYERS 16
+
+typedef struct {
+  uintptr_t layer_key;
+  uint64_t presented_count;
+  uint64_t dropped_count;
+  double last_presented_time_s;
+  uint64_t last_interval_ns;
+  uint64_t ewma_interval_ns;
+  uint64_t last_latency_ns;
+  uint32_t screen_max_fps;
+  uint32_t flags;
+} malt_layer_telemetry_t;
+
+static pthread_mutex_t malt_scanout_lock = PTHREAD_MUTEX_INITIALIZER;
+static malt_layer_telemetry_t malt_layer_telemetry[MALT_MAX_TELEMETRY_LAYERS];
+static uint32_t malt_layer_telemetry_rr = 0;
+static double malt_scanout_window_start = 0.0;
+static double malt_scanout_last_time = 0.0;
+static uint64_t malt_scanout_presented = 0;
+static uint64_t malt_scanout_dropped = 0;
+static double malt_scanout_lat_sum = 0.0;
+static double malt_scanout_lat_min = 1e9;
+static double malt_scanout_lat_max = 0.0;
+static double malt_scanout_intervals[256];
+static uint32_t malt_scanout_interval_count = 0;
+static uint32_t malt_scanout_lt8 = 0;
+static uint32_t malt_scanout_n83 = 0;
+static uint32_t malt_scanout_n16 = 0;
+
+static malt_layer_telemetry_t *
+malt_find_or_alloc_telemetry_locked(uintptr_t layer_key, bool create) {
+  if (!layer_key)
+    return NULL;
+  int free_idx = -1;
+  for (int i = 0; i < MALT_MAX_TELEMETRY_LAYERS; i++) {
+    if (malt_layer_telemetry[i].layer_key == layer_key)
+      return &malt_layer_telemetry[i];
+    if (free_idx < 0 && malt_layer_telemetry[i].layer_key == 0)
+      free_idx = i;
+  }
+  if (!create)
+    return NULL;
+  int idx = free_idx >= 0 ? free_idx : (int)(malt_layer_telemetry_rr++ % MALT_MAX_TELEMETRY_LAYERS);
+  memset(&malt_layer_telemetry[idx], 0, sizeof(malt_layer_telemetry[idx]));
+  malt_layer_telemetry[idx].layer_key = layer_key;
+  return &malt_layer_telemetry[idx];
+}
+
+static bool
+malt_layer_has_hud_active(CAMetalLayer *layer) {
+  const char *env = getenv("MTL_HUD_ENABLED");
+  bool env_on = env && env[0] && env[0] != '0';
+  if (!layer)
+    return env_on;
+  if (@available(macOS 13.0, *)) {
+    NSDictionary *props = layer.developerHUDProperties;
+    if (props) {
+      id mode = props[@"mode"];
+      if ([mode isKindOfClass:[NSString class]]) {
+        if ([(NSString *)mode isEqualToString:@"off"])
+          return false;
+        return true;
+      }
+    }
+  }
+  return env_on;
+}
+
+static int
+malt_cmp_double(const void *a, const void *b) {
+  double da = *(const double *)a, db = *(const double *)b;
+  return (da > db) - (da < db);
+}
+
+static void
+malt_attach_scanout_probe(id<MTLDrawable> drawable) {
+  if (!drawable)
+    return;
+  uintptr_t layer_key = 0;
+  if ([drawable respondsToSelector:@selector(layer)]) {
+    CAMetalLayer *layer = [(id<CAMetalDrawable>)drawable layer];
+    layer_key = (uintptr_t)layer;
+  }
+  double submit_t = CACurrentMediaTime();
+  bool trace_on = malt_present_trace_enabled();
+  [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+    double pt = d.presentedTime;
+    double now = CACurrentMediaTime();
+    pthread_mutex_lock(&malt_scanout_lock);
+    malt_layer_telemetry_t *lt = malt_find_or_alloc_telemetry_locked(layer_key, true);
+    if (lt) {
+      if (pt <= 0.0) {
+        lt->dropped_count++;
+      } else {
+        lt->presented_count++;
+        double lat_s = pt - submit_t;
+        if (lat_s >= 0.0 && lat_s < 5.0)
+          lt->last_latency_ns = (uint64_t)(lat_s * 1e9);
+        if (lt->last_presented_time_s > 0.0 && pt > lt->last_presented_time_s) {
+          uint64_t iv_ns = (uint64_t)((pt - lt->last_presented_time_s) * 1e9);
+          lt->last_interval_ns = iv_ns;
+          if (lt->ewma_interval_ns == 0)
+            lt->ewma_interval_ns = iv_ns;
+          else
+            lt->ewma_interval_ns = (lt->ewma_interval_ns * 7 + iv_ns) / 8;
+        }
+        lt->last_presented_time_s = pt;
+      }
+    }
+    if (trace_on) {
+      if (malt_scanout_window_start <= 0.0)
+        malt_scanout_window_start = now;
+      if (pt <= 0.0) {
+        malt_scanout_dropped++;
+      } else {
+        malt_scanout_presented++;
+        double lat_ms = (pt - submit_t) * 1000.0;
+        if (lat_ms >= 0.0 && lat_ms < 5000.0) {
+          malt_scanout_lat_sum += lat_ms;
+          if (lat_ms < malt_scanout_lat_min) malt_scanout_lat_min = lat_ms;
+          if (lat_ms > malt_scanout_lat_max) malt_scanout_lat_max = lat_ms;
+        }
+        if (malt_scanout_last_time > 0.0 && pt > malt_scanout_last_time) {
+          double iv_ms = (pt - malt_scanout_last_time) * 1000.0;
+          if (malt_scanout_interval_count < 256)
+            malt_scanout_intervals[malt_scanout_interval_count++] = iv_ms;
+          if (iv_ms < 8.0) malt_scanout_lt8++;
+          else if (iv_ms <= 8.7) malt_scanout_n83++;
+          else if (iv_ms >= 16.0 && iv_ms <= 17.3) malt_scanout_n16++;
+        }
+        malt_scanout_last_time = pt;
+      }
+      double elapsed = now - malt_scanout_window_start;
+      if (elapsed >= 0.5 && (malt_scanout_presented + malt_scanout_dropped) >= 10) {
+        double fps = malt_scanout_presented / elapsed;
+        double avg_lat = malt_scanout_presented ? (malt_scanout_lat_sum / malt_scanout_presented) : 0.0;
+        double p50 = 0.0, iv_min = 0.0, iv_max = 0.0;
+        if (malt_scanout_interval_count > 0) {
+          qsort(malt_scanout_intervals, malt_scanout_interval_count, sizeof(double), malt_cmp_double);
+          iv_min = malt_scanout_intervals[0];
+          p50 = malt_scanout_intervals[malt_scanout_interval_count / 2];
+          iv_max = malt_scanout_intervals[malt_scanout_interval_count - 1];
+        }
+        fprintf(stderr,
+                "[dxmt-scanout] scanoutFPS=%.1f pres=%llu drop=%llu avgLat=%.2fms minLat=%.2fms maxLat=%.2fms intMin=%.2fms intP50=%.2fms intMax=%.2fms lt8=%u n83=%u n16=%u\n",
+                fps, (unsigned long long)malt_scanout_presented, (unsigned long long)malt_scanout_dropped,
+                avg_lat, malt_scanout_lat_min < 1e8 ? malt_scanout_lat_min : 0.0, malt_scanout_lat_max,
+                iv_min, p50, iv_max, malt_scanout_lt8, malt_scanout_n83, malt_scanout_n16);
+        fflush(stderr);
+        malt_scanout_window_start = now;
+        malt_scanout_presented = 0;
+        malt_scanout_dropped = 0;
+        malt_scanout_lat_sum = 0.0;
+        malt_scanout_lat_min = 1e9;
+        malt_scanout_lat_max = 0.0;
+        malt_scanout_interval_count = 0;
+        malt_scanout_lt8 = 0;
+        malt_scanout_n83 = 0;
+        malt_scanout_n16 = 0;
+      }
+    }
+    pthread_mutex_unlock(&malt_scanout_lock);
+  }];
+}
+
+static NTSTATUS
+_MetalLayer_getPresentStats(void *obj) {
+  struct unixcall_generic_obj_ptr_noret *params = obj;
+  CAMetalLayer *layer = (CAMetalLayer *)params->handle;
+  struct WMTLayerPresentStats *out = WMT_HOSTPTR(params->arg.ptr);
+  memset(out, 0, sizeof(*out));
+  double now_s = CACurrentMediaTime();
+  out->last_host_time_ns = now_s > 0.0 ? (uint64_t)(now_s * 1e9) : 0;
+  pthread_mutex_lock(&malt_scanout_lock);
+  malt_layer_telemetry_t *lt = malt_find_or_alloc_telemetry_locked((uintptr_t)layer, false);
+  if (lt) {
+    out->presented_count = lt->presented_count;
+    out->dropped_count = lt->dropped_count;
+    out->last_presented_time_ns = lt->last_presented_time_s > 0.0 ? (uint64_t)(lt->last_presented_time_s * 1e9) : 0;
+    out->last_interval_ns = lt->last_interval_ns;
+    out->ewma_interval_ns = lt->ewma_interval_ns;
+    out->last_latency_ns = lt->last_latency_ns;
+    out->screen_max_fps = lt->screen_max_fps;
+    out->flags = lt->flags;
+  }
+  pthread_mutex_unlock(&malt_scanout_lock);
+  return STATUS_SUCCESS;
+}
+
+#define MALT_COMPLETION_RING_CAP 128
+
+typedef struct {
+  _Atomic int refcount;
+  pthread_mutex_t lock;
+  pthread_cond_t cond;
+  bool stopped;
+  uint32_t head;
+  uint32_t tail;
+  uint32_t count;
+  struct WMTCompletionRecord ring[MALT_COMPLETION_RING_CAP];
+} malt_completion_monitor_t;
+
+static void
+malt_completion_monitor_retain(malt_completion_monitor_t *mon) {
+  atomic_fetch_add_explicit(&mon->refcount, 1, memory_order_relaxed);
+}
+
+static void
+malt_completion_monitor_release(malt_completion_monitor_t *mon) {
+  if (atomic_fetch_sub_explicit(&mon->refcount, 1, memory_order_acq_rel) == 1) {
+    pthread_cond_destroy(&mon->cond);
+    pthread_mutex_destroy(&mon->lock);
+    free(mon);
+  }
+}
+
+static NTSTATUS
+_WMTCompletionMonitor_create(void *obj) {
+  struct unixcall_generic_obj_ret *params = obj;
+  malt_completion_monitor_t *mon = calloc(1, sizeof(*mon));
+  if (mon) {
+    atomic_init(&mon->refcount, 1);
+    pthread_mutex_init(&mon->lock, NULL);
+    pthread_cond_init(&mon->cond, NULL);
+  }
+  params->ret = (obj_handle_t)mon;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_WMTCompletionMonitor_destroy(void *obj) {
+  struct unixcall_generic_obj_noret *params = obj;
+  malt_completion_monitor_t *mon = (malt_completion_monitor_t *)params->handle;
+  if (!mon)
+    return STATUS_SUCCESS;
+  pthread_mutex_lock(&mon->lock);
+  mon->stopped = true;
+  pthread_cond_broadcast(&mon->cond);
+  pthread_mutex_unlock(&mon->lock);
+  malt_completion_monitor_release(mon);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLCommandBuffer_addCompletionMonitor(void *obj) {
+  struct unixcall_generic_obj_obj_uint64_noret *params = obj;
+  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->handle;
+  malt_completion_monitor_t *mon = (malt_completion_monitor_t *)params->arg0;
+  uint64_t seq = params->arg1;
+  if (!cmdbuf || !mon)
+    return STATUS_SUCCESS;
+  malt_completion_monitor_retain(mon);
+  [cmdbuf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+    double gs = cb.GPUStartTime;
+    double ge = cb.GPUEndTime;
+    struct WMTCompletionRecord rec;
+    rec.seq = seq;
+    rec.gpu_start_ns = gs > 0.0 ? (uint64_t)(gs * 1e9) : 0;
+    rec.gpu_end_ns = ge > 0.0 ? (uint64_t)(ge * 1e9) : 0;
+    rec.status = (uint32_t)cb.status;
+    rec.reserved = 0;
+
+    pthread_mutex_lock(&mon->lock);
+    if (!mon->stopped) {
+      if (mon->count < MALT_COMPLETION_RING_CAP) {
+        mon->ring[mon->tail] = rec;
+        mon->tail = (mon->tail + 1) % MALT_COMPLETION_RING_CAP;
+        mon->count++;
+      } else {
+        /* Overwrite oldest only if ring overflows (should never happen with <= 32 chunks). */
+        mon->ring[mon->tail] = rec;
+        mon->tail = (mon->tail + 1) % MALT_COMPLETION_RING_CAP;
+        mon->head = (mon->head + 1) % MALT_COMPLETION_RING_CAP;
+      }
+      pthread_cond_broadcast(&mon->cond);
+    }
+    pthread_mutex_unlock(&mon->lock);
+    malt_completion_monitor_release(mon);
+  }];
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_WMTCompletionMonitor_wait(void *obj) {
+  struct unixcall_completion_monitor_wait *params = obj;
+  malt_completion_monitor_t *mon = (malt_completion_monitor_t *)params->monitor;
+  struct WMTCompletionRecord *out = WMT_HOSTPTR(params->records.ptr);
+  uint32_t max_records = params->max_records;
+  uint32_t timeout_ms = params->timeout_ms;
+  params->ret_count = 0;
+  if (!mon || !out || max_records == 0)
+    return STATUS_SUCCESS;
+
+  pthread_mutex_lock(&mon->lock);
+  if (mon->count == 0 && !mon->stopped && timeout_ms > 0) {
+    struct timespec rel;
+    rel.tv_sec = timeout_ms / 1000;
+    rel.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
+    pthread_cond_timedwait_relative_np(&mon->cond, &mon->lock, &rel);
+  }
+  uint32_t n = 0;
+  while (mon->count > 0 && n < max_records) {
+    out[n++] = mon->ring[mon->head];
+    mon->head = (mon->head + 1) % MALT_COMPLETION_RING_CAP;
+    mon->count--;
+  }
+  pthread_mutex_unlock(&mon->lock);
+  params->ret_count = n;
+  return STATUS_SUCCESS;
+}
+
 static NTSTATUS
 _MTLCommandBuffer_presentDrawable(void *obj) {
   struct unixcall_generic_obj_obj_noret *params = obj;
-  [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg];
+  id<MTLDrawable> drawable = (id<MTLDrawable>)params->arg;
+  malt_attach_scanout_probe(drawable);
+  [(id<MTLCommandBuffer>)params->handle presentDrawable:drawable];
   return STATUS_SUCCESS;
 }
 
 static NTSTATUS
 _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
   struct unixcall_generic_obj_obj_double_noret *params = obj;
-  [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg0
+  id<MTLDrawable> drawable = (id<MTLDrawable>)params->arg0;
+  malt_attach_scanout_probe(drawable);
+  [(id<MTLCommandBuffer>)params->handle presentDrawable:drawable
                                    afterMinimumDuration:params->arg1];
   return STATUS_SUCCESS;
 }
@@ -2279,6 +2605,50 @@ _MetalLayer_setProps(void *obj) {
     layer.displaySyncEnabled = props->display_sync_enabled;
     layer.drawableSize = CGSizeMake(props->drawable_width, props->drawable_height);
     layer.pixelFormat = to_metal_pixel_format(props->pixel_format);
+    if (props->maximum_drawable_count == 2 || props->maximum_drawable_count == 3)
+      layer.maximumDrawableCount = props->maximum_drawable_count;
+    {
+      int win_fs = -1;
+      long max_hz = 0;
+      id owner = layer.delegate;
+      if ([owner isKindOfClass:[NSView class]]) {
+        NSWindow *win = [(NSView *)owner window];
+        if (win) {
+          win_fs = (win.styleMask & NSWindowStyleMaskFullScreen) ? 1 : 0;
+          if (win.screen)
+            max_hz = (long)win.screen.maximumFramesPerSecond;
+        }
+      }
+      if (max_hz <= 0 && [NSScreen mainScreen])
+        max_hz = (long)[[NSScreen mainScreen] maximumFramesPerSecond];
+      uint32_t flags = 0;
+      if (malt_layer_has_hud_active(layer))
+        flags |= WMTLayerPresentFlagHUDActive;
+      if (win_fs == 1)
+        flags |= WMTLayerPresentFlagFullscreen;
+      pthread_mutex_lock(&malt_scanout_lock);
+      malt_layer_telemetry_t *lt = malt_find_or_alloc_telemetry_locked((uintptr_t)layer, true);
+      if (lt) {
+        lt->screen_max_fps = max_hz > 0 ? (uint32_t)max_hz : 60u;
+        lt->flags = flags;
+      }
+      pthread_mutex_unlock(&malt_scanout_lock);
+
+      if (malt_present_trace_enabled()) {
+        int comp_alpha = -1;
+        SEL sel = @selector(compositesAlpha);
+        if ([layer respondsToSelector:sel])
+          comp_alpha = ((BOOL (*)(id, SEL))objc_msgSend)(layer, sel) ? 1 : 0;
+        fprintf(stderr,
+                "[dxmt-present] layer setProps: %.0fx%.0f scale=%.2f fmt=%lu opaque=%d fbOnly=%d displaySync=%d maxDrawables=%lu compAlpha=%d winFS=%d screenMaxHz=%ld hud=%d edr=%d\n",
+                layer.drawableSize.width, layer.drawableSize.height, layer.contentsScale,
+                (unsigned long)layer.pixelFormat, (int)layer.isOpaque, (int)layer.framebufferOnly,
+                (int)layer.displaySyncEnabled, (unsigned long)layer.maximumDrawableCount,
+                comp_alpha, win_fs, max_hz, (int)((flags & WMTLayerPresentFlagHUDActive) != 0),
+                (int)layer.wantsExtendedDynamicRangeContent);
+        fflush(stderr);
+      }
+    }
   });
   return STATUS_SUCCESS;
 }
@@ -2296,6 +2666,7 @@ _MetalLayer_getProps(void *obj) {
   props->drawable_height = layer.drawableSize.height;
   props->drawable_width = layer.drawableSize.width;
   props->pixel_format = layer.pixelFormat;
+  props->maximum_drawable_count = (uint32_t)layer.maximumDrawableCount;
   {
     /* FineWine: how many display pixels the layer covers, which is not its drawable size
      * when a program renders smaller than its window (or Wine's Retina mode is off). */
@@ -4180,6 +4551,11 @@ const void *__wine_unix_call_funcs[] = {
     &_MTLDevice_newLibraryWithSource,
     &_MTLTexture_getBytes,
     &_WMTSetShaderCompileThread,
+    &_MetalLayer_getPresentStats,
+    &_WMTCompletionMonitor_create,
+    &_WMTCompletionMonitor_destroy,
+    &_MTLCommandBuffer_addCompletionMonitor,
+    &_WMTCompletionMonitor_wait,
 };
 
 #ifndef DXMT_NATIVE
@@ -4331,5 +4707,10 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_MTLDevice_newLibraryWithSource,
     &_MTLTexture_getBytes,
     &_WMTSetShaderCompileThread,
+    &_MetalLayer_getPresentStats,
+    &_WMTCompletionMonitor_create,
+    &_WMTCompletionMonitor_destroy,
+    &_MTLCommandBuffer_addCompletionMonitor,
+    &_WMTCompletionMonitor_wait,
 };
 #endif

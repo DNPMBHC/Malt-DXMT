@@ -3,7 +3,9 @@
 #include "thread.hpp"
 #include "util_win32_compat.h"
 #include "winemetal.h"
+#include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <queue>
 #include <unordered_map>
 
@@ -47,9 +49,17 @@ private:
 };
 
 template <typename Task> task_scheduler<Task>::task_scheduler() {
-  max_threads = dxmt::thread::hardware_concurrency() * 2;
+  uint64_t hw = std::max<uint64_t>(1, dxmt::thread::hardware_concurrency());
+  /* Malt: keep shader compilation workers bounded so they run on E-cores without starving P-cores. */
+  uint64_t default_max = std::clamp<uint64_t>(hw / 2, 2, 6);
+  if (const char *env = std::getenv("DXMT_SHADER_COMPILE_THREADS")) {
+    long v = std::strtol(env, nullptr, 10);
+    if (v >= 1 && v <= 32)
+      default_max = static_cast<uint64_t>(v);
+  }
+  max_threads = default_max;
   workers_.reserve(max_threads);
-  threads = 2;
+  threads = std::min<uint64_t>(2, max_threads);
 
   for (unsigned i = 0; i < threads; i++) {
     workers_.emplace_back([this]() { worker_func(); });
@@ -76,7 +86,9 @@ task_scheduler<Task>::worker_func() {
   // FineWine: the pipelines this thread makes are the game's, and count toward the overlay
   // shown while shaders compile.
   WMTSetShaderCompileThread();
-  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+  /* Malt: run background shader compile workers at BELOW_NORMAL (macOS UTILITY QoS / E-cores)
+   * instead of TIME_CRITICAL so they never preempt GameThread / RenderThread / RHIThread on P-cores. */
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
   while (!destroyed.load()) {
     Task task;
     {

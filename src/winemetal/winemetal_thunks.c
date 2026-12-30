@@ -1336,3 +1336,50 @@ WINEMETAL_API void
 WMTSetShaderCompileThread(void) {
   UNIX_CALL(146, NULL);
 }
+
+WINEMETAL_API void
+MetalLayer_getPresentStats(obj_handle_t layer, struct WMTLayerPresentStats *stats) {
+  struct unixcall_generic_obj_ptr_noret params;
+  params.handle = layer;
+  WMT_MEMPTR_SET(params.arg, stats);
+  UNIX_CALL(147, &params);
+}
+
+WINEMETAL_API obj_handle_t
+WMTCompletionMonitor_create(void) {
+  struct unixcall_generic_obj_ret params;
+  params.ret = 0;
+  UNIX_CALL(148, &params);
+  return params.ret;
+}
+
+WINEMETAL_API void
+WMTCompletionMonitor_destroy(obj_handle_t monitor) {
+  struct unixcall_generic_obj_noret params;
+  params.handle = monitor;
+  UNIX_CALL(149, &params);
+}
+
+WINEMETAL_API void
+MTLCommandBuffer_addCompletionMonitor(obj_handle_t cmdbuf, obj_handle_t monitor, uint64_t seq) {
+  struct unixcall_generic_obj_obj_uint64_noret params;
+  params.handle = cmdbuf;
+  params.arg0 = monitor;
+  params.arg1 = seq;
+  UNIX_CALL(150, &params);
+}
+
+WINEMETAL_API uint32_t
+WMTCompletionMonitor_wait(
+    obj_handle_t monitor, struct WMTCompletionRecord *records, uint32_t max_records, uint32_t timeout_ms
+) {
+  struct unixcall_completion_monitor_wait params;
+  params.monitor = monitor;
+  WMT_MEMPTR_SET(params.records, records);
+  params.max_records = max_records;
+  params.timeout_ms = timeout_ms;
+  params.ret_count = 0;
+  params.reserved = 0;
+  UNIX_CALL(151, &params);
+  return params.ret_count;
+}
