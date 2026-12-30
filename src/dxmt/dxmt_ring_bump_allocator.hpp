@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Metal.hpp"
+#include "dxmt_residency.hpp"
 #include "log/log.hpp"
 #include "thread.hpp"
 #include "util_math.hpp"
@@ -25,6 +26,11 @@ public:
   allocate(uint64_t seq_id, uint64_t coherent_id, size_t size, size_t alignment);
 
   void free_blocks(uint64_t coherent_id);
+
+  void attachResidencySet(ResidencySetManager *mgr) {
+    std::lock_guard<mutex> lock(mutex_);
+    allocator_.attachResidencySet(mgr);
+  }
 
 private:
   struct Allocation {
@@ -57,14 +63,27 @@ public:
     buffer_info_.options = block_options;
   }
 
+  void attachResidencySet(ResidencySetManager *mgr) { residency_mgr_ = mgr; }
+
   class Block {
   public:
     WMT::Reference<WMT::Buffer> buffer;
     uint64_t gpu_address;
+    uint64_t residency_token = 0;
+
+    ~Block() {
+      if (residency_token && buffer) {
+        ResidencySetManager::scheduleRemove(residency_token, buffer);
+        residency_token = 0;
+      }
+    }
 
     Block() = default;
     Block(const Block &copy) = delete;
-    Block(Block &&move) = default;
+    Block(Block &&move) noexcept
+        : buffer(std::move(move.buffer)), gpu_address(move.gpu_address), residency_token(move.residency_token) {
+      move.residency_token = 0;
+    }
   };
 
   Block
@@ -73,12 +92,17 @@ public:
     buffer_info_.length = block_size;
     block.buffer = device_.newBuffer(buffer_info_);
     block.gpu_address = buffer_info_.gpu_address;
+    if (residency_mgr_ && residency_mgr_->enabled() && block.buffer) {
+      block.residency_token = residency_mgr_->token();
+      residency_mgr_->addStaticResource(block.buffer);
+    }
     return block;
   };
 
 private:
   WMT::Device device_;
   WMTBufferInfo buffer_info_;
+  ResidencySetManager *residency_mgr_ = nullptr;
 };
 
 class StagingBufferBlockAllocator {
@@ -89,14 +113,21 @@ public:
     placed_buffer_ = placed_buffer;
   }
 
+  void attachResidencySet(ResidencySetManager *mgr) { residency_mgr_ = mgr; }
+
   class Block {
   public:
     WMT::Reference<WMT::Buffer> buffer;
     uint64_t gpu_address = 0;
     void *mapped_address = nullptr;
+    uint64_t residency_token = 0;
     bool owns_memory = false;
 
     ~Block() {
+      if (residency_token && buffer) {
+        ResidencySetManager::scheduleRemove(residency_token, buffer);
+        residency_token = 0;
+      }
       if (owns_memory && mapped_address) {
         free(mapped_address);
       }
@@ -111,8 +142,10 @@ public:
       buffer = std::move(move.buffer);
       gpu_address = move.gpu_address;
       mapped_address = move.mapped_address;
+      residency_token = move.residency_token;
       owns_memory = move.owns_memory;
       move.mapped_address = nullptr;
+      move.residency_token = 0;
       move.owns_memory = false;
     };
   };
@@ -128,6 +161,10 @@ public:
     info.length = block_size;
     block.buffer = device_.newBuffer(info);
     block.gpu_address = info.gpu_address;
+    if (residency_mgr_ && residency_mgr_->enabled() && block.buffer) {
+      block.residency_token = residency_mgr_->token();
+      residency_mgr_->addStaticResource(block.buffer);
+    }
 #ifndef __i386__
     if (!placed_buffer_ &&
         (buffer_info_ & WMTResourceStorageModeMemoryless) == WMTResourceStorageModeShared) {
@@ -140,6 +177,7 @@ public:
 private:
   WMT::Device device_;
   WMTResourceOptions buffer_info_;
+  ResidencySetManager *residency_mgr_ = nullptr;
   bool placed_buffer_;
 };
 

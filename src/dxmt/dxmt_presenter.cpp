@@ -6,6 +6,7 @@
 #include "config/config.hpp"
 #include "dxmt_format.hpp"
 #include "dxmt_presenter.hpp"
+#include "dxmt_residency.hpp"
 #include "log/log.hpp"
 #include "util_env.hpp"
 #include "util_likely.hpp"
@@ -178,6 +179,9 @@ Presenter::ensureMailboxResourcesLocked() {
   uint32_t old_count = 0;
   std::array<obj_handle_t, kMailboxSlots> new_handles = {};
   for (size_t i = 0; i < kMailboxSlots; i++) {
+    uint64_t old_tok = mailbox_resident_tokens_[i].exchange(0, std::memory_order_acq_rel);
+    if (old_tok && mailbox_textures_[i])
+      ResidencySetManager::scheduleRemove(old_tok, mailbox_textures_[i]);
     if (mailbox_textures_[i]) {
       old_handles[old_count++] = mailbox_textures_[i].handle;
       old_refs[i] = std::move(mailbox_textures_[i]);
@@ -516,8 +520,12 @@ Presenter::shutdownMailbox() {
     entry.alloc = nullptr;
     entry.done_seq = 0;
   }
-  for (size_t i = 0; i < kMailboxSlots; i++)
+  for (size_t i = 0; i < kMailboxSlots; i++) {
+    uint64_t old_tok = mailbox_resident_tokens_[i].exchange(0, std::memory_order_acq_rel);
+    if (old_tok && mailbox_textures_[i])
+      ResidencySetManager::scheduleRemove(old_tok, mailbox_textures_[i]);
     mailbox_textures_[i] = nullptr;
+  }
   if (present_residency_set_) {
     MTLResidencySet_destroy(present_residency_set_, present_queue_);
     present_residency_set_ = NULL_OBJECT_HANDLE;
@@ -858,6 +866,99 @@ Presenter::synchronizeLayerProperties() {
     metadata.edr_scale *= 0.8;
 
   return {metadata, ++frame_requested_, this};
+}
+
+bool
+Presenter::tryEnqueueZeroCopyMailbox(
+    WMT::Texture backbuffer, bool allow_mailbox,
+    Rc<TextureAllocation> &backbuffer_alloc, MailboxTicket &out_ticket
+) {
+  out_ticket.slot = -1;
+  out_ticket.seq = 0;
+  out_ticket.external_alloc = nullptr;
+  bool direct_compatible = !current_pso_is_hdr_ &&
+                           !current_pso_gamma_enabled_ &&
+                           sample_count_ == 1 &&
+                           !Is_sRGBVariant(source_format_) &&
+                           backbuffer.width() == (uint64_t)layer_props_.drawable_width &&
+                           backbuffer.height() == (uint64_t)layer_props_.drawable_height &&
+                           backbuffer.pixelFormat() == layer_props_.pixel_format;
+  if (!allow_mailbox || !async_mailbox_configured_ || !backbuffer_alloc || !direct_compatible ||
+      !mailbox_ready_.load(std::memory_order_acquire))
+    return false;
+  uint64_t seq = 0;
+  {
+    std::lock_guard<dxmt::mutex> lock(mailbox_mutex_);
+    if (!mailbox_stop_ &&
+        pending_main_external_count_ < kMaxPendingMainExternal &&
+        mailbox_width_ == (uint64_t)layer_props_.drawable_width &&
+        mailbox_height_ == (uint64_t)layer_props_.drawable_height &&
+        mailbox_format_ == layer_props_.pixel_format) {
+      for (auto &p : pending_main_external_) {
+        if (!p.alloc) {
+          seq = ++mailbox_next_seq_;
+          p.alloc = backbuffer_alloc;
+          p.seq = seq;
+          pending_main_external_count_++;
+          break;
+        }
+      }
+    }
+  }
+  if (seq == 0)
+    return false;
+  out_ticket.slot = kZeroCopyExternalSlot;
+  out_ticket.seq = seq;
+  out_ticket.external_alloc = std::move(backbuffer_alloc);
+  mailbox_zerocopy_count_.fetch_add(1, std::memory_order_relaxed);
+  if (present_trace_ && !mailbox_logged_zerocopy_) {
+    mailbox_logged_zerocopy_ = true;
+    std::fprintf(
+        stderr,
+        "[dxmt-present] Zero-copy multi-buffer mailbox active: %llux%llu fmt=%u (0 main-queue copy)\n",
+        (unsigned long long)backbuffer.width(), (unsigned long long)backbuffer.height(),
+        (unsigned)backbuffer.pixelFormat()
+    );
+    std::fflush(stderr);
+  }
+  return true;
+}
+
+void
+Presenter::ensureMailboxSlotResident(int slot, ResidencySetManager *mgr) {
+  if (!mgr || !mgr->enabled() || slot < 0 || slot >= (int)kMailboxSlots)
+    return;
+  if (!mailbox_textures_[slot])
+    return;
+  mgr->ensureResourceResident(mailbox_resident_tokens_[slot], mailbox_textures_[slot]);
+}
+
+bool
+Presenter::tryAcquireMailboxFastCopy(
+    WMT::Texture backbuffer, bool allow_mailbox,
+    WMT::Texture &out_texture, MailboxTicket &out_ticket
+) {
+  out_texture = WMT::Texture{NULL_OBJECT_HANDLE};
+  out_ticket.slot = -1;
+  out_ticket.seq = 0;
+  out_ticket.external_alloc = nullptr;
+  bool direct_compatible = !current_pso_is_hdr_ &&
+                           !current_pso_gamma_enabled_ &&
+                           sample_count_ == 1 &&
+                           !Is_sRGBVariant(source_format_) &&
+                           backbuffer.width() == (uint64_t)layer_props_.drawable_width &&
+                           backbuffer.height() == (uint64_t)layer_props_.drawable_height &&
+                           backbuffer.pixelFormat() == layer_props_.pixel_format;
+  if (!mailbox_fast_copy_ || !allow_mailbox || !async_mailbox_configured_ || !direct_compatible ||
+      !mailbox_ready_.load(std::memory_order_acquire))
+    return false;
+  int slot = -1;
+  uint64_t seq = 0;
+  if (!acquireMailboxSlot(out_texture, slot, seq))
+    return false;
+  out_ticket.slot = slot;
+  out_ticket.seq = seq;
+  return true;
 }
 
 WMT::MetalDrawable

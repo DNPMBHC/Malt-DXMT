@@ -106,7 +106,7 @@ public:
   }
 
   void
-  encode(WMT::CommandBuffer cmdbuf, ArgumentEncodingContext &enc) {
+  encode(WMT::CommandBuffer &cmdbuf, ArgumentEncodingContext &enc) {
     enc.$$setEncodingContext(
       chunk_id,
       frame_
@@ -114,9 +114,9 @@ public:
     auto& statistics = enc.currentFrameStatistics();
     auto t0 = clock::now();
     list_enc.execute(enc);
-    attached_cmdbuf = cmdbuf;
     auto t1 = clock::now();
     readback = enc.flushCommands(cmdbuf, chunk_id, chunk_event_id);
+    attached_cmdbuf = cmdbuf;
     auto t2 = clock::now();
     statistics.encode_prepare_interval += (t1 - t0);
     statistics.encode_flush_interval += (t2 - t1);
@@ -216,6 +216,11 @@ public:
   CommandQueue(WMT::Device device);
 
   ~CommandQueue();
+
+  WMT::CommandBuffer
+  createLegacyCommandBuffer() {
+    return commandQueue.commandBuffer();
+  }
 
   ResidencySetManager &residencySet() noexcept { return residency_mgr_; }
 

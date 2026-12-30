@@ -15,6 +15,8 @@
 
 namespace dxmt {
 
+class ResidencySetManager;
+
 struct DXMTPresentMetadata {
   float edr_scale;
   float max_content_luminance;
@@ -74,6 +76,15 @@ public:
   bool isAsyncMailboxConfigured() const { return async_mailbox_configured_; }
   bool tryAcquireMailboxForUpscale(
       WMT::Texture src_hint, WMT::Texture &out_texture, MailboxTicket &out_ticket
+  );
+  bool tryAcquireMailboxFastCopy(
+      WMT::Texture backbuffer, bool allow_mailbox,
+      WMT::Texture &out_texture, MailboxTicket &out_ticket
+  );
+  void ensureMailboxSlotResident(int slot, ResidencySetManager *mgr);
+  bool tryEnqueueZeroCopyMailbox(
+      WMT::Texture backbuffer, bool allow_mailbox,
+      Rc<TextureAllocation> &backbuffer_alloc, MailboxTicket &out_ticket
   );
   void publishMailboxFrame(int slot, uint64_t seq, Rc<TextureAllocation> external_alloc = nullptr);
   bool isExternalAllocationBusy(const TextureAllocation *alloc);
@@ -198,6 +209,7 @@ private:
   uint64_t mailbox_height_ = 0;
   WMTPixelFormat mailbox_format_ = WMTPixelFormatInvalid;
   std::array<WMT::Reference<WMT::Texture>, kMailboxSlots> mailbox_textures_;
+  std::array<std::atomic<uint64_t>, kMailboxSlots> mailbox_resident_tokens_{};
   WMT::Reference<WMT::CommandQueue> present_queue_;
   WMT::Reference<WMT::SharedEvent> present_event_;
   obj_handle_t present_residency_set_ = NULL_OBJECT_HANDLE;

@@ -69,6 +69,9 @@ CommandQueue::CommandQueue(WMT::Device device) :
   };
   event = device.newSharedEvent();
   if (residency_mgr_.init(device, commandQueue, 1024)) {
+    staging_allocator.attachResidencySet(&residency_mgr_);
+    copy_temp_allocator.attachResidencySet(&residency_mgr_);
+    argbuf_allocator.attachResidencySet(&residency_mgr_);
     argument_encoding_ctx.attachResidencySet(&residency_mgr_);
   }
   argument_encoding_ctx.initM4Backend();
@@ -174,27 +177,41 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
   }
   }
 
-  auto cmdbuf = commandQueue.commandBuffer();
-  chunk.attached_cmdbuf = cmdbuf;
   if (argument_encoding_ctx.m4BackendEnabled()) {
+    chunk.attached_cmdbuf = WMT::CommandBuffer{NULL_OBJECT_HANDLE};
+    WMT::CommandBuffer legacy_cmdbuf{NULL_OBJECT_HANDLE};
     argument_encoding_ctx.setPendingInitEvent(
         chunk.resource_initializer_event_id ? initializer.event().handle : NULL_OBJECT_HANDLE,
         chunk.resource_initializer_event_id
     );
+    argument_encoding_ctx.setCompletionMonitor(completion_monitor_, seq);
+    chunk.encode(legacy_cmdbuf, this->argument_encoding_ctx);
+    chunk.mailbox_tickets = this->argument_encoding_ctx.takeMailboxTickets();
+    chunk.present_completions = this->argument_encoding_ctx.takePresentCompletions();
+    if (!argument_encoding_ctx.lastFlushUsedPureM4()) {
+      if (chunk.attached_cmdbuf.handle) {
+        if (completion_monitor_)
+          chunk.attached_cmdbuf.addCompletionMonitor(completion_monitor_, seq);
+        residency_mgr_.flush();
+        chunk.attached_cmdbuf.commit();
+      }
+    }
   } else {
+    auto cmdbuf = commandQueue.commandBuffer();
     argument_encoding_ctx.setPendingInitEvent(NULL_OBJECT_HANDLE, 0);
+    argument_encoding_ctx.setCompletionMonitor(NULL_OBJECT_HANDLE, 0);
     if (chunk.resource_initializer_event_id) {
       cmdbuf.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
     }
+    chunk.encode(cmdbuf, this->argument_encoding_ctx);
+    chunk.mailbox_tickets = this->argument_encoding_ctx.takeMailboxTickets();
+    chunk.present_completions = this->argument_encoding_ctx.takePresentCompletions();
+    if (completion_monitor_) {
+      cmdbuf.addCompletionMonitor(completion_monitor_, seq);
+    }
+    residency_mgr_.flush();
+    cmdbuf.commit();
   }
-  chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
-  chunk.mailbox_tickets = this->argument_encoding_ctx.takeMailboxTickets();
-  chunk.present_completions = this->argument_encoding_ctx.takePresentCompletions();
-  if (completion_monitor_) {
-    cmdbuf.addCompletionMonitor(completion_monitor_, seq);
-  }
-  residency_mgr_.flush();
-  cmdbuf.commit();
 
   ready_for_commit.fetch_add(1, std::memory_order_release);
   ready_for_commit.notify_one();
@@ -253,7 +270,10 @@ CommandQueue::WaitForFinishThread() {
 
   auto complete_chunk_immediate = [](CommandChunk &chunk, uint32_t status) {
     if (status == WMTCommandBufferStatusError) {
-      ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
+      if (chunk.attached_cmdbuf)
+        ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
+      else
+        ERR("Device error at frame ", chunk.frame_, " (Metal 4 command buffer)");
     } else {
       for (auto &ticket : chunk.mailbox_tickets) {
         if (ticket.valid())

@@ -2276,6 +2276,12 @@ WINEMETAL_API uint32_t WMT4Backend_submitBatch(
     const struct WMT4EventWait *waits, uint32_t wait_count,
     obj_handle_t signal_event, uint64_t signal_value
 );
+WINEMETAL_API uint32_t WMT4Backend_submitBatchEx(
+    obj_handle_t backend, const struct WMTBatchPassDesc *passes, uint32_t pass_count,
+    const struct WMT4EventWait *waits, uint32_t wait_count,
+    obj_handle_t signal_event, uint64_t signal_value,
+    obj_handle_t completion_monitor, uint64_t completion_seq
+);
 WINEMETAL_API void WMT4Backend_getInfo(obj_handle_t backend, struct WMT4BackendInfo *info);
 
 #endif

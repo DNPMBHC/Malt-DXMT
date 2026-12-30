@@ -321,6 +321,8 @@ public:
     queries_.push_back({query, num_samples_ - 1});
   }
 
+  bool hasPendingSamples() const noexcept { return num_samples_ > 0; }
+
   std::unique_ptr<TimestampReadback>
   flush(WMT::CommandBuffer cmdbuf) {
     if (num_samples_ == 0)

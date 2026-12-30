@@ -100,7 +100,7 @@ ArgumentEncodingContext::initM4Backend() {
   m4_trace_enabled_ = (m4_env == "trace" || trace_enabled_);
   auto *mgr = residency_mgr_.load(std::memory_order_acquire);
   obj_handle_t rs_handle = (mgr && mgr->enabled()) ? mgr->handle() : NULL_OBJECT_HANDLE;
-  m4_backend_ = WMT4Backend_create(device_.handle, rs_handle, 4);
+  m4_backend_ = WMT4Backend_create(device_.handle, rs_handle, 12);
   if (m4_backend_ == NULL_OBJECT_HANDLE) {
     WARN("DXMT_METAL4 requested but Metal 4 backend unavailable; falling back to Metal 3");
     return false;
@@ -979,8 +979,9 @@ ArgumentEncodingContext::$$setEncodingContext(uint64_t seq_id, uint64_t frame_id
 constexpr unsigned kEncoderOptimizerThreshold = 64;
 
 QueryReadbacks
-ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id) {
+ArgumentEncodingContext::flushCommands(WMT::CommandBuffer &cmdbuf, uint64_t seqId, uint64_t event_seq_id) {
   assert(!encoder_current);
+  last_flush_pure_m4_ = false;
 
   unsigned encoder_count = encoder_count_;
   unsigned encoder_index = 0;
@@ -1236,6 +1237,12 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   }
   std::erase_if(pending_queries_, [=](auto &query) -> bool { return query->queryEndAt() == seqId; });
 
+  auto ensure_legacy_cmdbuf = [&]() {
+    if (!cmdbuf.handle)
+      cmdbuf = queue_.createLegacyCommandBuffer();
+  };
+  if (timestamp_state_.hasPendingSamples())
+    ensure_legacy_cmdbuf();
   readbacks.timestamp = timestamp_state_.flush(cmdbuf);
 
   std::vector<WMTBatchPassDesc> batch;
@@ -1281,10 +1288,11 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   uint64_t chunk_max_enc_id = 0;
   bool chunk_uses_legacy = false;
   bool chunk_used_m4 = false;
-  auto flush_batch = [&]() {
-    if (batch.empty())
-      return;
+  bool m4_finalized = false;
+  auto flush_batch_ex = [&](bool finalize_chunk) {
     if (m4_backend_ != NULL_OBJECT_HANDLE && !chunk_uses_legacy) {
+      if (batch.empty() && !finalize_chunk)
+        return;
       if (auto *mgr = residency_mgr_.load(std::memory_order_acquire))
         mgr->flush();
       struct WMT4EventWait waits[2];
@@ -1297,24 +1305,33 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         waits[wait_count++] = {m4_handoff_event_.handle, m4_pending_legacy_seq_};
         m4_pending_legacy_seq_ = 0;
       }
-      uint64_t sig_val = ++m4_last_gpu_seq_;
-      WMT4Backend_submitBatch(
-          m4_backend_, batch.data(), static_cast<uint32_t>(batch.size()),
+      obj_handle_t sig_ev = finalize_chunk ? queue_.event.handle : (m4_handoff_event_ ? m4_handoff_event_.handle : NULL_OBJECT_HANDLE);
+      uint64_t sig_val = finalize_chunk ? event_seq_id : (m4_handoff_event_ ? ++m4_last_gpu_seq_ : 0);
+      obj_handle_t mon = finalize_chunk ? completion_monitor_ : NULL_OBJECT_HANDLE;
+      uint64_t mon_seq = finalize_chunk ? completion_seq_ : 0;
+      WMT4Backend_submitBatchEx(
+          m4_backend_, batch.empty() ? nullptr : batch.data(), static_cast<uint32_t>(batch.size()),
           wait_count ? waits : nullptr, wait_count,
-          m4_handoff_event_ ? m4_handoff_event_.handle : NULL_OBJECT_HANDLE,
-          m4_handoff_event_ ? sig_val : 0
+          sig_ev, sig_val, mon, mon_seq
       );
+      if (finalize_chunk)
+        m4_finalized = true;
       chunk_used_m4 = true;
-    } else {
+    } else if (!batch.empty()) {
+      ensure_legacy_cmdbuf();
       cmdbuf.encodeBatch(batch.data(), static_cast<uint32_t>(batch.size()));
     }
-    batch_encode_calls_++;
-    batch_encode_passes_ += batch.size();
-    batch.clear();
-    destroy_deferred();
+    if (!batch.empty()) {
+      batch_encode_calls_++;
+      batch_encode_passes_ += batch.size();
+      batch.clear();
+      destroy_deferred();
+    }
   };
+  auto flush_batch = [&]() { flush_batch_ex(false); };
   auto enter_legacy = [&]() {
     flush_batch();
+    ensure_legacy_cmdbuf();
     if (m4_backend_ != NULL_OBJECT_HANDLE && !chunk_uses_legacy) {
       if (pending_init_event_val_ != 0 && pending_init_event_ != NULL_OBJECT_HANDLE) {
         cmdbuf.encodeWaitForEvent(queue_.initializer.event(), pending_init_event_val_);
@@ -1688,8 +1705,46 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       break;
     }
     case EncoderType::Present: {
-      enter_legacy();
       auto data = static_cast<PresentData *>(current);
+      if (m4_backend_ != NULL_OBJECT_HANDLE && !chunk_uses_legacy && batch_encode_enabled_) {
+        Presenter::MailboxTicket ticket;
+        if (data->presenter->tryEnqueueZeroCopyMailbox(
+                data->backbuffer, data->allow_mailbox, data->backbuffer_alloc, ticket)) {
+          ticket.presenter = data->presenter;
+          pending_mailbox_tickets_.push_back(std::move(ticket));
+          data->~PresentData();
+          break;
+        }
+        WMT::Texture mb_tex{NULL_OBJECT_HANDLE};
+        if (data->presenter->tryAcquireMailboxFastCopy(
+                data->backbuffer, data->allow_mailbox, mb_tex, ticket)) {
+          data->presenter->ensureMailboxSlotResident(ticket.slot, residency_mgr_.load(std::memory_order_acquire));
+          auto *copy_cmd = static_cast<wmtcmd_blit_copy_texture *>(
+              allocate_cpu_heap(sizeof(wmtcmd_blit_copy_texture), 16));
+          copy_cmd->type = WMTBlitCommandCopyTexture;
+          copy_cmd->next.set(nullptr);
+          copy_cmd->src = data->backbuffer.handle;
+          copy_cmd->dst = mb_tex.handle;
+          f_w_pre.clear(); f_u_pre.clear();
+          if (wait_ts_fence && timestamp_fence_)
+            f_w_pre.push_back(timestamp_fence_.handle);
+          data->fence_wait.forEach([&](auto id) { f_w_pre.push_back(fence_pool_[id].handle); });
+          data->fence_update.forEach([&](auto id) { f_u_pre.push_back(fence_pool_[id].handle); });
+          active_chunk_fences.merge(data->fence_update);
+          pending_ts_wait.merge(data->fence_update);
+          WMTBatchPassDesc p{};
+          p.type = WMTBatchPassBlit;
+          p.cmd_head.set(copy_cmd);
+          alloc_fences(f_w_pre, p.wait_fences_pre, p.wait_fences_pre_count);
+          alloc_fences(f_u_pre, p.update_fences_pre, p.update_fences_pre_count);
+          batch.push_back(p);
+          ticket.presenter = data->presenter;
+          pending_mailbox_tickets_.push_back(std::move(ticket));
+          data->~PresentData();
+          break;
+        }
+      }
+      enter_legacy();
       active_chunk_fences.merge(data->fence_update);
       pending_ts_wait.merge(data->fence_update);
       auto t0 = clock::now();
@@ -2027,36 +2082,49 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     }
     encoder_index--;
   }
-  flush_batch();
-  encoder_head.next = nullptr;
-  encoder_last = &encoder_head;
-  encoder_count_ = 0;
+  if (m4_backend_ != NULL_OBJECT_HANDLE && !chunk_uses_legacy && !cmdbuf.handle) {
+    flush_batch_ex(true);
+    last_flush_pure_m4_ = m4_finalized;
+    encoder_head.next = nullptr;
+    encoder_last = &encoder_head;
+    encoder_count_ = 0;
+  } else {
+    flush_batch();
+    encoder_head.next = nullptr;
+    encoder_last = &encoder_head;
+    encoder_count_ = 0;
 
-  if (m4_backend_ != NULL_OBJECT_HANDLE) {
-    if (pending_init_event_val_ != 0 && pending_init_event_ != NULL_OBJECT_HANDLE) {
-      cmdbuf.encodeWaitForEvent(queue_.initializer.event(), pending_init_event_val_);
-      pending_init_event_val_ = 0;
+    ensure_legacy_cmdbuf();
+    if (m4_backend_ != NULL_OBJECT_HANDLE) {
+      if (pending_init_event_val_ != 0 && pending_init_event_ != NULL_OBJECT_HANDLE) {
+        cmdbuf.encodeWaitForEvent(queue_.initializer.event(), pending_init_event_val_);
+        pending_init_event_val_ = 0;
+      }
+      if (chunk_used_m4 && !chunk_uses_legacy && m4_handoff_event_) {
+        cmdbuf.encodeWaitForEvent(m4_handoff_event_, m4_last_gpu_seq_);
+      } else if (chunk_uses_legacy && m4_handoff_event_) {
+        cmdbuf.encodeSignalEvent(m4_handoff_event_, ++m4_last_gpu_seq_);
+        m4_pending_legacy_seq_ = m4_last_gpu_seq_;
+      }
     }
-    if (chunk_used_m4 && !chunk_uses_legacy && m4_handoff_event_) {
-      cmdbuf.encodeWaitForEvent(m4_handoff_event_, m4_last_gpu_seq_);
-    } else if (chunk_uses_legacy && m4_handoff_event_) {
-      cmdbuf.encodeSignalEvent(m4_handoff_event_, ++m4_last_gpu_seq_);
-      m4_pending_legacy_seq_ = m4_last_gpu_seq_;
-    }
+    cmdbuf.encodeSignalEvent(queue_.event, event_seq_id);
   }
-  cmdbuf.encodeSignalEvent(queue_.event, event_seq_id);
   if (m4_backend_ != NULL_OBJECT_HANDLE && m4_trace_enabled_ &&
       (batch_encode_calls_ == 1 || (batch_encode_calls_ % 120) == 0)) {
     struct WMT4BackendInfo info{};
     WMT4Backend_getInfo(m4_backend_, &info);
+    auto &st = currentFrameStatistics();
+    double prep_ms = st.encode_prepare_interval.count() / 1000000.0;
+    double flush_ms = (st.encode_flush_interval - st.drawable_blocking_interval).count() / 1000000.0;
     fprintf(stderr,
-            "[dxmt-m4] submits=%llu passes=%llu splits=%llu stateSkip=%llu fallbackRS=%llu maxAllocKB=%llu\n",
+            "[dxmt-m4] submits=%llu passes=%llu splits=%llu stateSkip=%llu fallbackRS=%llu maxAllocKB=%llu prepMs=%.2f flushMs=%.2f\n",
             (unsigned long long)info.submit_count,
             (unsigned long long)info.pass_count,
             (unsigned long long)info.split_count,
             (unsigned long long)info.state_skip_count,
             (unsigned long long)info.fallback_residency_adds,
-            (unsigned long long)(info.max_allocator_bytes / 1024));
+            (unsigned long long)(info.max_allocator_bytes / 1024),
+            prep_ms, flush_ms);
     fflush(stderr);
   }
   if (trace_enabled_ && (batch_encode_calls_ == 1 || (batch_encode_calls_ % 120) == 0) && batch_encode_calls_ > 0) {

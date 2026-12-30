@@ -364,6 +364,8 @@ public:
   std::pair<BufferAllocation *, uint64_t>
   access(Rc<Buffer> const &buffer, unsigned offset, unsigned length, int flags) {
     auto allocation = buffer->current();
+    if (auto *mgr = residency_mgr_.load(std::memory_order_acquire))
+      mgr->ensureResident(allocation, allocation->buffer());
     trackBuffer<stage>(allocation, flags);
     return {allocation, allocation->currentSuballocationOffset()};
   }
@@ -372,8 +374,13 @@ public:
   std::pair<BufferView const &, uint32_t>
   access(Rc<Buffer> const &buffer, uint64_t viewId, int flags) {
     auto allocation = buffer->current();
-    trackBuffer<stage>(allocation, flags);
     auto &view = buffer->view_(viewId, allocation);
+    if (auto *mgr = residency_mgr_.load(std::memory_order_acquire)) {
+      mgr->ensureResident(allocation, allocation->buffer());
+      if (view.texture.handle != allocation->buffer().handle)
+        mgr->ensureResourceResident(view.resident_token, view.texture);
+    }
+    trackBuffer<stage>(allocation, flags);
     return {view, allocation->currentSuballocationOffset(view.suballocation_texel)};
   }
 
@@ -381,6 +388,8 @@ public:
   WMT::Texture
   access(Rc<Texture> const &texture, unsigned level, unsigned slice, int flags) {
     auto allocation = texture->current();
+    if (auto *mgr = residency_mgr_.load(std::memory_order_acquire))
+      mgr->ensureResident(allocation, allocation->residencyResource());
     retainAllocation(allocation);
     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
@@ -398,8 +407,14 @@ public:
   access(Rc<Texture> const &texture, uint64_t viewId, int flags) {
     assert(viewId);
     auto allocation = texture->current();
-    retainAllocation(allocation);
     auto &view = texture->view(viewId, allocation);
+    if (auto *mgr = residency_mgr_.load(std::memory_order_acquire)) {
+      WMT::Resource parent_res = allocation->residencyResource();
+      mgr->ensureResident(allocation, parent_res);
+      if (view.texture.handle != parent_res.handle)
+        mgr->ensureResourceResident(view.resident_token, view.texture);
+    }
+    retainAllocation(allocation);
     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
         track<stage>(allocation->fenceTrackers[0], flags);
@@ -566,6 +581,12 @@ public:
     pending_init_event_ = ev;
     pending_init_event_val_ = val;
   }
+  void setCompletionMonitor(obj_handle_t mon, uint64_t seq) noexcept {
+    completion_monitor_ = mon;
+    completion_seq_ = seq;
+  }
+  bool lastFlushUsedPureM4() const noexcept { return last_flush_pure_m4_; }
+  bool hasPendingTimestamps() const noexcept { return timestamp_state_.hasPendingSamples(); }
 
   template <PipelineStage stage, PipelineKind kind>
   void
@@ -832,7 +853,7 @@ public:
   
   AllocatedTempBufferSlice allocateTempBuffer1(size_t size, size_t alignment);
 
-  QueryReadbacks flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id);
+  QueryReadbacks flushCommands(WMT::CommandBuffer &cmdbuf, uint64_t seqId, uint64_t event_seq_id);
 
   uint64_t currentSeqId() {return seq_id_;}
 
@@ -964,6 +985,9 @@ private:
   uint64_t m4_pending_legacy_seq_ = 0;
   obj_handle_t pending_init_event_ = NULL_OBJECT_HANDLE;
   uint64_t pending_init_event_val_ = 0;
+  obj_handle_t completion_monitor_ = NULL_OBJECT_HANDLE;
+  uint64_t completion_seq_ = 0;
+  bool last_flush_pure_m4_ = false;
   bool m4_trace_enabled_ = false;
   FenceLocalityCheck fence_locality_;
 

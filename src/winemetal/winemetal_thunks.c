@@ -1478,3 +1478,26 @@ WMT4Backend_getInfo(obj_handle_t backend, struct WMT4BackendInfo *info) {
   WMT_MEMPTR_SET(params.info, info);
   UNIX_CALL(159, &params);
 }
+
+WINEMETAL_API uint32_t
+WMT4Backend_submitBatchEx(
+    obj_handle_t backend, const struct WMTBatchPassDesc *passes, uint32_t pass_count,
+    const struct WMT4EventWait *waits, uint32_t wait_count,
+    obj_handle_t signal_event, uint64_t signal_value,
+    obj_handle_t completion_monitor, uint64_t completion_seq
+) {
+  struct unixcall_wmt4_submit_batch_ex params;
+  params.backend = backend;
+  WMT_MEMPTR_SET(params.passes, (void *)passes);
+  params.pass_count = pass_count;
+  params.wait_count = wait_count;
+  WMT_MEMPTR_SET(params.waits, (void *)waits);
+  params.signal_event = signal_event;
+  params.signal_value = signal_value;
+  params.completion_monitor = completion_monitor;
+  params.completion_seq = completion_seq;
+  params.ret_status = 0;
+  params.reserved = 0;
+  UNIX_CALL(160, &params);
+  return params.ret_status;
+}

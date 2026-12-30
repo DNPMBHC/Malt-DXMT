@@ -2662,6 +2662,33 @@ _WMTCompletionMonitor_destroy(void *obj) {
   return STATUS_SUCCESS;
 }
 
+static void
+malt_completion_monitor_push(malt_completion_monitor_t *mon, uint64_t seq, double gs, double ge, uint32_t status) {
+  struct WMTCompletionRecord rec;
+  rec.seq = seq;
+  rec.gpu_start_ns = gs > 0.0 ? (uint64_t)(gs * 1e9) : 0;
+  rec.gpu_end_ns = ge > 0.0 ? (uint64_t)(ge * 1e9) : 0;
+  rec.status = status;
+  rec.reserved = 0;
+
+  pthread_mutex_lock(&mon->lock);
+  if (!mon->stopped) {
+    if (mon->count < MALT_COMPLETION_RING_CAP) {
+      mon->ring[mon->tail] = rec;
+      mon->tail = (mon->tail + 1) % MALT_COMPLETION_RING_CAP;
+      mon->count++;
+    } else {
+      /* Overwrite oldest only if ring overflows and flag overflow so waiter can fall back to status polling. */
+      mon->ring[mon->tail] = rec;
+      mon->tail = (mon->tail + 1) % MALT_COMPLETION_RING_CAP;
+      mon->head = (mon->head + 1) % MALT_COMPLETION_RING_CAP;
+      mon->overflowed = true;
+    }
+    pthread_cond_broadcast(&mon->cond);
+  }
+  pthread_mutex_unlock(&mon->lock);
+}
+
 static NTSTATUS
 _MTLCommandBuffer_addCompletionMonitor(void *obj) {
   struct unixcall_generic_obj_obj_uint64_noret *params = obj;
@@ -2672,31 +2699,7 @@ _MTLCommandBuffer_addCompletionMonitor(void *obj) {
     return STATUS_SUCCESS;
   malt_completion_monitor_retain(mon);
   [cmdbuf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-    double gs = cb.GPUStartTime;
-    double ge = cb.GPUEndTime;
-    struct WMTCompletionRecord rec;
-    rec.seq = seq;
-    rec.gpu_start_ns = gs > 0.0 ? (uint64_t)(gs * 1e9) : 0;
-    rec.gpu_end_ns = ge > 0.0 ? (uint64_t)(ge * 1e9) : 0;
-    rec.status = (uint32_t)cb.status;
-    rec.reserved = 0;
-
-    pthread_mutex_lock(&mon->lock);
-    if (!mon->stopped) {
-      if (mon->count < MALT_COMPLETION_RING_CAP) {
-        mon->ring[mon->tail] = rec;
-        mon->tail = (mon->tail + 1) % MALT_COMPLETION_RING_CAP;
-        mon->count++;
-      } else {
-        /* Overwrite oldest only if ring overflows and flag overflow so waiter can fall back to status polling. */
-        mon->ring[mon->tail] = rec;
-        mon->tail = (mon->tail + 1) % MALT_COMPLETION_RING_CAP;
-        mon->head = (mon->head + 1) % MALT_COMPLETION_RING_CAP;
-        mon->overflowed = true;
-      }
-      pthread_cond_broadcast(&mon->cond);
-    }
-    pthread_mutex_unlock(&mon->lock);
+    malt_completion_monitor_push(mon, seq, cb.GPUStartTime, cb.GPUEndTime, (uint32_t)cb.status);
     malt_completion_monitor_release(mon);
   }];
   return STATUS_SUCCESS;
@@ -4981,8 +4984,9 @@ _WMTSetShaderCompileThread(void *obj) {
  * ============================================================================ */
 
 #if defined(MAC_OS_VERSION_26_0)
-#define WMT4_MAX_SLOTS 4
-#define WMT4_INLINE_BUF_SIZE (256u * 1024u)
+#define WMT4_MAX_SLOTS 12
+#define WMT4_INLINE_BUF_SIZE (64u * 1024u)
+#define WMT4_ALLOC_HIGH_WATER (32u * 1024u * 1024u)
 
 struct wmt4_temp_buf_list {
   id<MTLBuffer> *items;
@@ -5031,7 +5035,26 @@ struct wmt4_backend {
   uint64_t state_skip_count;
   uint64_t fallback_rs_adds;
   uint64_t max_alloc_bytes;
+  _Atomic uint64_t gpu_ns_total;
+  _Atomic uint64_t gpu_commit_count;
+  MTL4RenderPassDescriptor *rpd_scratch;
+  uint8_t rpd_color_mask;
+  uint8_t rpd_has_depth;
+  uint8_t rpd_has_stencil;
+  int debug_rs;
   int trace;
+  /* IMP cache for hot Metal 4 draw/binding selectors */
+  Class table_cls;
+  void (*imp_table_set_addr)(id, SEL, MTLGPUAddress, NSUInteger);
+  Class renc_cls;
+  void (*imp_renc_set_table)(id, SEL, id, MTLRenderStages);
+  void (*imp_renc_set_pso)(id, SEL, id);
+  void (*imp_renc_set_dss)(id, SEL, id);
+  void (*imp_renc_set_sref)(id, SEL, uint32_t);
+  void (*imp_renc_set_vp)(id, SEL, MTLViewport);
+  void (*imp_renc_set_sr)(id, SEL, MTLScissorRect);
+  void (*imp_renc_draw)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, NSUInteger);
+  void (*imp_renc_draw_idx)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, MTLGPUAddress, NSUInteger, NSUInteger, NSInteger, NSUInteger);
 };
 
 struct wmt4_render_state {
@@ -5070,8 +5093,42 @@ wmt4_hash_ptr(uintptr_t p) {
 
 API_AVAILABLE(macos(26.0))
 static void
+wmt4_cache_table_imps(struct wmt4_backend *b, id<MTL4ArgumentTable> tbl) {
+  Class c = object_getClass(tbl);
+  if (__builtin_expect(c == b->table_cls, 1))
+    return;
+  b->table_cls = c;
+  b->imp_table_set_addr = (void (*)(id, SEL, MTLGPUAddress, NSUInteger))class_getMethodImplementation(c, @selector(setAddress:atIndex:));
+}
+
+API_AVAILABLE(macos(26.0))
+static void
+wmt4_cache_renc_imps(struct wmt4_backend *b, id<MTL4RenderCommandEncoder> enc) {
+  Class c = object_getClass(enc);
+  if (__builtin_expect(c == b->renc_cls, 1))
+    return;
+  b->renc_cls = c;
+  b->imp_renc_set_table = (void (*)(id, SEL, id, MTLRenderStages))class_getMethodImplementation(c, @selector(setArgumentTable:atStages:));
+  b->imp_renc_set_pso = (void (*)(id, SEL, id))class_getMethodImplementation(c, @selector(setRenderPipelineState:));
+  b->imp_renc_set_dss = (void (*)(id, SEL, id))class_getMethodImplementation(c, @selector(setDepthStencilState:));
+  b->imp_renc_set_sref = (void (*)(id, SEL, uint32_t))class_getMethodImplementation(c, @selector(setStencilReferenceValue:));
+  b->imp_renc_set_vp = (void (*)(id, SEL, MTLViewport))class_getMethodImplementation(c, @selector(setViewport:));
+  b->imp_renc_set_sr = (void (*)(id, SEL, MTLScissorRect))class_getMethodImplementation(c, @selector(setScissorRect:));
+  b->imp_renc_draw = (void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, NSUInteger))class_getMethodImplementation(c, @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:));
+  b->imp_renc_draw_idx = (void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, MTLGPUAddress, NSUInteger, NSUInteger, NSInteger, NSUInteger))class_getMethodImplementation(c, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:instanceCount:baseVertex:baseInstance:));
+}
+
+static inline void
+wmt4_table_set_addr(struct wmt4_backend *b, id<MTL4ArgumentTable> tbl, MTLGPUAddress addr, NSUInteger idx) {
+  b->imp_table_set_addr(tbl, @selector(setAddress:atIndex:), addr, idx);
+}
+
+API_AVAILABLE(macos(26.0))
+static inline void
 wmt4_rs_ensure(struct wmt4_backend *b, id<MTLResource> res) {
-  if (!b || !b->fallback_rs || !res)
+  if (__builtin_expect(!b->debug_rs, 1))
+    return;
+  if (!b->fallback_rs || !res)
     return;
   uintptr_t key = (uintptr_t)res;
   if (!b->rs_seen.keys) {
@@ -5093,7 +5150,14 @@ wmt4_rs_ensure(struct wmt4_backend *b, id<MTLResource> res) {
           pos = (pos + 1) & nmask;
         nk[pos] = b->rs_seen.keys[i];
       }
-      free(b->rs_seen.keys);
+      uint64_t gcnt = atomic_load_explicit(&b->gpu_commit_count, memory_order_relaxed);
+    uint64_t gns = atomic_load_explicit(&b->gpu_ns_total, memory_order_relaxed);
+    if (b->trace || gcnt > 0) {
+      fprintf(stderr, "[dxmt-m4-gpu] commits=%llu avgGpuCommitMs=%.3f\n",
+              (unsigned long long)gcnt, gcnt ? (double)gns / (double)gcnt / 1e6 : 0.0);
+      fflush(stderr);
+    }
+    free(b->rs_seen.keys);
       b->rs_seen.keys = nk;
       b->rs_seen.cap = new_cap;
     }
@@ -5110,6 +5174,18 @@ wmt4_rs_ensure(struct wmt4_backend *b, id<MTLResource> res) {
   [b->fallback_rs addAllocation:res];
   b->fallback_rs_dirty = 1;
   b->fallback_rs_adds++;
+  if (b->debug_rs && b->fallback_rs_adds <= 32) {
+    NSString *lbl = res.label;
+    int in_ext = (b->external_rs && [b->external_rs containsAllocation:res]) ? 1 : 0;
+    unsigned long long sz = 0;
+    if ([res conformsToProtocol:@protocol(MTLBuffer)]) sz = ((id<MTLBuffer>)res).length;
+    else if ([res conformsToProtocol:@protocol(MTLTexture)]) sz = ((unsigned long long)((id<MTLTexture>)res).width << 16) | ((id<MTLTexture>)res).height;
+    fprintf(stderr, "[dxmt-m4-rs] #%llu inExt=%d class=%s sz=0x%llx label=%s\n",
+            (unsigned long long)b->fallback_rs_adds, in_ext,
+            class_getName(object_getClass(res)), sz,
+            lbl ? lbl.UTF8String : "(nil)");
+    fflush(stderr);
+  }
 }
 
 API_AVAILABLE(macos(26.0))
@@ -5155,91 +5231,110 @@ wmt4_alloc_inline_bytes(struct wmt4_backend *b, struct wmt4_slot *slot, const vo
 
 API_AVAILABLE(macos(26.0))
 static MTL4RenderPassDescriptor *
-wmt4_build_render_pass_descriptor(const struct WMTRenderPassInfo *info, int continuation, int suppress_resolve) {
-  MTL4RenderPassDescriptor *d = [[MTL4RenderPassDescriptor alloc] init];
+wmt4_fill_render_pass_descriptor(struct wmt4_backend *b, const struct WMTRenderPassInfo *info, int continuation, int suppress_resolve) {
+  MTL4RenderPassDescriptor *d = b->rpd_scratch;
+  uint8_t new_cmask = 0;
   for (unsigned i = 0; i < 8; i++) {
     id<MTLTexture> tex = (id<MTLTexture>)info->colors[i].texture;
-    d.colorAttachments[i].clearColor = MTLClearColorMake(
+    if (!tex) {
+      if (b->rpd_color_mask & (1u << i)) {
+        MTLRenderPassColorAttachmentDescriptor *ca = d.colorAttachments[i];
+        ca.texture = nil;
+        ca.resolveTexture = nil;
+      }
+      continue;
+    }
+    new_cmask |= (uint8_t)(1u << i);
+    MTLRenderPassColorAttachmentDescriptor *ca = d.colorAttachments[i];
+    ca.clearColor = MTLClearColorMake(
         info->colors[i].clear_color.r, info->colors[i].clear_color.g,
         info->colors[i].clear_color.b, info->colors[i].clear_color.a
     );
-    d.colorAttachments[i].level = info->colors[i].level;
-    d.colorAttachments[i].slice = info->colors[i].slice;
-    d.colorAttachments[i].depthPlane = info->colors[i].depth_plane;
-    d.colorAttachments[i].texture = tex;
-    d.colorAttachments[i].loadAction =
-        (continuation && tex) ? MTLLoadActionLoad : (MTLLoadAction)info->colors[i].load_action;
+    ca.level = info->colors[i].level;
+    ca.slice = info->colors[i].slice;
+    ca.depthPlane = info->colors[i].depth_plane;
+    ca.texture = tex;
+    ca.loadAction = continuation ? MTLLoadActionLoad : (MTLLoadAction)info->colors[i].load_action;
     MTLStoreAction sa = (MTLStoreAction)info->colors[i].store_action;
     id<MTLTexture> rtex = (id<MTLTexture>)info->colors[i].resolve_texture;
-    if (suppress_resolve && tex) {
+    if (suppress_resolve) {
       sa = MTLStoreActionStore;
       rtex = nil;
     }
-    d.colorAttachments[i].storeAction = sa;
-    d.colorAttachments[i].resolveTexture = rtex;
-    d.colorAttachments[i].resolveLevel = info->colors[i].resolve_level;
-    d.colorAttachments[i].resolveSlice = info->colors[i].resolve_slice;
-    d.colorAttachments[i].resolveDepthPlane = info->colors[i].resolve_depth_plane;
+    ca.storeAction = sa;
+    ca.resolveTexture = rtex;
+    if (rtex) {
+      ca.resolveLevel = info->colors[i].resolve_level;
+      ca.resolveSlice = info->colors[i].resolve_slice;
+      ca.resolveDepthPlane = info->colors[i].resolve_depth_plane;
+    }
   }
+  b->rpd_color_mask = new_cmask;
   if (info->depth.texture) {
-    d.depthAttachment.clearDepth = info->depth.clear_depth;
-    d.depthAttachment.depthPlane = info->depth.depth_plane;
-    d.depthAttachment.level = info->depth.level;
-    d.depthAttachment.slice = info->depth.slice;
-    d.depthAttachment.texture = (id<MTLTexture>)info->depth.texture;
-    d.depthAttachment.loadAction = continuation ? MTLLoadActionLoad : (MTLLoadAction)info->depth.load_action;
-    d.depthAttachment.storeAction =
-        suppress_resolve ? MTLStoreActionStore : (MTLStoreAction)info->depth.store_action;
+    b->rpd_has_depth = 1;
+    MTLRenderPassDepthAttachmentDescriptor *da = d.depthAttachment;
+    da.clearDepth = info->depth.clear_depth;
+    da.depthPlane = info->depth.depth_plane;
+    da.level = info->depth.level;
+    da.slice = info->depth.slice;
+    da.texture = (id<MTLTexture>)info->depth.texture;
+    da.loadAction = continuation ? MTLLoadActionLoad : (MTLLoadAction)info->depth.load_action;
+    da.storeAction = suppress_resolve ? MTLStoreActionStore : (MTLStoreAction)info->depth.store_action;
+  } else if (b->rpd_has_depth) {
+    b->rpd_has_depth = 0;
+    d.depthAttachment.texture = nil;
   }
   if (info->stencil.texture) {
-    d.stencilAttachment.clearStencil = info->stencil.clear_stencil;
-    d.stencilAttachment.depthPlane = info->stencil.depth_plane;
-    d.stencilAttachment.level = info->stencil.level;
-    d.stencilAttachment.slice = info->stencil.slice;
-    d.stencilAttachment.texture = (id<MTLTexture>)info->stencil.texture;
-    d.stencilAttachment.loadAction = continuation ? MTLLoadActionLoad : (MTLLoadAction)info->stencil.load_action;
-    d.stencilAttachment.storeAction =
-        suppress_resolve ? MTLStoreActionStore : (MTLStoreAction)info->stencil.store_action;
+    b->rpd_has_stencil = 1;
+    MTLRenderPassStencilAttachmentDescriptor *sa = d.stencilAttachment;
+    sa.clearStencil = info->stencil.clear_stencil;
+    sa.depthPlane = info->stencil.depth_plane;
+    sa.level = info->stencil.level;
+    sa.slice = info->stencil.slice;
+    sa.texture = (id<MTLTexture>)info->stencil.texture;
+    sa.loadAction = continuation ? MTLLoadActionLoad : (MTLLoadAction)info->stencil.load_action;
+    sa.storeAction = suppress_resolve ? MTLStoreActionStore : (MTLStoreAction)info->stencil.store_action;
+  } else if (b->rpd_has_stencil) {
+    b->rpd_has_stencil = 0;
+    d.stencilAttachment.texture = nil;
   }
   d.defaultRasterSampleCount = info->default_raster_sample_count;
   d.renderTargetArrayLength = info->render_target_array_length;
   d.renderTargetHeight = info->render_target_height;
   d.renderTargetWidth = info->render_target_width;
   d.visibilityResultBuffer = (id<MTLBuffer>)info->visibility_buffer;
-  if (info->tile_height && info->tile_width) {
-    d.tileWidth = info->tile_width;
-    d.tileHeight = info->tile_height;
-  }
+  d.tileWidth = (info->tile_height && info->tile_width) ? info->tile_width : 0;
+  d.tileHeight = (info->tile_height && info->tile_width) ? info->tile_height : 0;
   return d;
 }
 
 API_AVAILABLE(macos(26.0))
 static void
-wmt4_flush_render_tables(struct wmt4_slot *slot, id<MTL4RenderCommandEncoder> enc, struct wmt4_render_state *s) {
+wmt4_flush_render_tables(struct wmt4_backend *b, struct wmt4_slot *slot, id<MTL4RenderCommandEncoder> enc, struct wmt4_render_state *s) {
   if (!s->dirty_stages)
     return;
   if (s->dirty_stages & MTLRenderStageVertex)
-    [enc setArgumentTable:slot->vs_table atStages:MTLRenderStageVertex];
+    b->imp_renc_set_table(enc, @selector(setArgumentTable:atStages:), slot->vs_table, MTLRenderStageVertex);
   if (s->dirty_stages & MTLRenderStageFragment)
-    [enc setArgumentTable:slot->fs_table atStages:MTLRenderStageFragment];
+    b->imp_renc_set_table(enc, @selector(setArgumentTable:atStages:), slot->fs_table, MTLRenderStageFragment);
   if (s->dirty_stages & MTLRenderStageObject)
-    [enc setArgumentTable:slot->obj_table atStages:MTLRenderStageObject];
+    b->imp_renc_set_table(enc, @selector(setArgumentTable:atStages:), slot->obj_table, MTLRenderStageObject);
   if (s->dirty_stages & MTLRenderStageMesh)
-    [enc setArgumentTable:slot->mesh_table atStages:MTLRenderStageMesh];
+    b->imp_renc_set_table(enc, @selector(setArgumentTable:atStages:), slot->mesh_table, MTLRenderStageMesh);
   s->dirty_stages = 0;
 }
 
 API_AVAILABLE(macos(26.0))
 static void
-wmt4_replay_render_state(struct wmt4_slot *slot, id<MTL4RenderCommandEncoder> enc, struct wmt4_render_state *s) {
+wmt4_replay_render_state(struct wmt4_backend *b, struct wmt4_slot *slot, id<MTL4RenderCommandEncoder> enc, struct wmt4_render_state *s) {
   if (s->vbuf_mask)
-    [enc setArgumentTable:slot->vs_table atStages:MTLRenderStageVertex];
+    b->imp_renc_set_table(enc, @selector(setArgumentTable:atStages:), slot->vs_table, MTLRenderStageVertex);
   if (s->fbuf_mask || s->fbytes_mask || s->ftex_mask)
-    [enc setArgumentTable:slot->fs_table atStages:MTLRenderStageFragment];
+    b->imp_renc_set_table(enc, @selector(setArgumentTable:atStages:), slot->fs_table, MTLRenderStageFragment);
   if (s->obuf_mask)
-    [enc setArgumentTable:slot->obj_table atStages:MTLRenderStageObject];
+    b->imp_renc_set_table(enc, @selector(setArgumentTable:atStages:), slot->obj_table, MTLRenderStageObject);
   if (s->mbuf_mask)
-    [enc setArgumentTable:slot->mesh_table atStages:MTLRenderStageMesh];
+    b->imp_renc_set_table(enc, @selector(setArgumentTable:atStages:), slot->mesh_table, MTLRenderStageMesh);
   s->dirty_stages = 0;
   if (s->pso)
     [enc setRenderPipelineState:s->pso];
@@ -5298,13 +5393,12 @@ wmt4_encode_render_commands(
       if (remaining_splits > 0)
         remaining_splits--;
       b->split_count++;
-      MTL4RenderPassDescriptor *cont = wmt4_build_render_pass_descriptor(rinfo, 1, remaining_splits > 0 ? 1 : 0);
+      MTL4RenderPassDescriptor *cont = wmt4_fill_render_pass_descriptor(b, rinfo, 1, remaining_splits > 0 ? 1 : 0);
       enc = [slot->cmdbuf renderCommandEncoderWithDescriptor:cont];
-      [cont release];
       [enc barrierAfterQueueStages:MTLStageFragment
                       beforeStages:(MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment)
                  visibilityOptions:MTL4VisibilityOptionDevice];
-      wmt4_replay_render_state(slot, enc, s);
+      wmt4_replay_render_state(b, slot, enc, s);
       *io_enc = enc;
       break;
     }
@@ -5316,13 +5410,12 @@ wmt4_encode_render_commands(
               visibilityOptions:MTL4VisibilityOptionDevice];
         [enc endEncoding];
         b->split_count++;
-        MTL4RenderPassDescriptor *cont = wmt4_build_render_pass_descriptor(rinfo, 1, remaining_splits > 0 ? 1 : 0);
+        MTL4RenderPassDescriptor *cont = wmt4_fill_render_pass_descriptor(b, rinfo, 1, remaining_splits > 0 ? 1 : 0);
         enc = [slot->cmdbuf renderCommandEncoderWithDescriptor:cont];
-        [cont release];
         [enc barrierAfterQueueStages:MTLStageFragment
                         beforeStages:(MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment)
                    visibilityOptions:MTL4VisibilityOptionDevice];
-        wmt4_replay_render_state(slot, enc, s);
+        wmt4_replay_render_state(b, slot, enc, s);
         *io_enc = enc;
       } else {
         MTLStages a = MTLStageVertex;
@@ -5351,7 +5444,7 @@ wmt4_encode_render_commands(
         s->vbuf_mask |= (1u << body->index);
         s->vbuf_base[body->index] = base;
         s->voff[body->index] = body->offset;
-        [slot->vs_table setAddress:(base ? base + body->offset : 0) atIndex:body->index];
+        wmt4_table_set_addr(b, slot->vs_table, (base ? base + body->offset : 0), body->index);
         s->dirty_stages |= MTLRenderStageVertex;
       }
       break;
@@ -5365,7 +5458,7 @@ wmt4_encode_render_commands(
         }
         s->voff[body->index] = body->offset;
         uint64_t base = s->vbuf_base[body->index];
-        [slot->vs_table setAddress:(base ? base + body->offset : 0) atIndex:body->index];
+        wmt4_table_set_addr(b, slot->vs_table, (base ? base + body->offset : 0), body->index);
         s->dirty_stages |= MTLRenderStageVertex;
       }
       break;
@@ -5384,7 +5477,7 @@ wmt4_encode_render_commands(
         s->fbytes_mask &= ~(1u << body->index);
         s->fbuf_base[body->index] = base;
         s->foff[body->index] = body->offset;
-        [slot->fs_table setAddress:(base ? base + body->offset : 0) atIndex:body->index];
+        wmt4_table_set_addr(b, slot->fs_table, (base ? base + body->offset : 0), body->index);
         s->dirty_stages |= MTLRenderStageFragment;
       }
       break;
@@ -5398,7 +5491,7 @@ wmt4_encode_render_commands(
         }
         s->foff[body->index] = body->offset;
         uint64_t base = s->fbuf_base[body->index];
-        [slot->fs_table setAddress:(base ? base + body->offset : 0) atIndex:body->index];
+        wmt4_table_set_addr(b, slot->fs_table, (base ? base + body->offset : 0), body->index);
         s->dirty_stages |= MTLRenderStageFragment;
       }
       break;
@@ -5416,7 +5509,7 @@ wmt4_encode_render_commands(
         s->obuf_mask |= (1u << body->index);
         s->obuf_base[body->index] = base;
         s->ooff[body->index] = body->offset;
-        [slot->obj_table setAddress:(base ? base + body->offset : 0) atIndex:body->index];
+        wmt4_table_set_addr(b, slot->obj_table, (base ? base + body->offset : 0), body->index);
         s->dirty_stages |= MTLRenderStageObject;
       }
       break;
@@ -5430,7 +5523,7 @@ wmt4_encode_render_commands(
         }
         s->ooff[body->index] = body->offset;
         uint64_t base = s->obuf_base[body->index];
-        [slot->obj_table setAddress:(base ? base + body->offset : 0) atIndex:body->index];
+        wmt4_table_set_addr(b, slot->obj_table, (base ? base + body->offset : 0), body->index);
         s->dirty_stages |= MTLRenderStageObject;
       }
       break;
@@ -5448,7 +5541,7 @@ wmt4_encode_render_commands(
         s->mbuf_mask |= (1u << body->index);
         s->mbuf_base[body->index] = base;
         s->moff[body->index] = body->offset;
-        [slot->mesh_table setAddress:(base ? base + body->offset : 0) atIndex:body->index];
+        wmt4_table_set_addr(b, slot->mesh_table, (base ? base + body->offset : 0), body->index);
         s->dirty_stages |= MTLRenderStageMesh;
       }
       break;
@@ -5462,7 +5555,7 @@ wmt4_encode_render_commands(
         }
         s->moff[body->index] = body->offset;
         uint64_t base = s->mbuf_base[body->index];
-        [slot->mesh_table setAddress:(base ? base + body->offset : 0) atIndex:body->index];
+        wmt4_table_set_addr(b, slot->mesh_table, (base ? base + body->offset : 0), body->index);
         s->dirty_stages |= MTLRenderStageMesh;
       }
       break;
@@ -5503,7 +5596,7 @@ wmt4_encode_render_commands(
         break;
       }
       s->pso = pso;
-      [enc setRenderPipelineState:pso];
+      b->imp_renc_set_pso(enc, @selector(setRenderPipelineState:), pso);
       break;
     }
     case WMTRenderCommandSetDSSO: {
@@ -5511,13 +5604,13 @@ wmt4_encode_render_commands(
       id<MTLDepthStencilState> dss = (id<MTLDepthStencilState>)body->dsso;
       if (!s->has_dss || s->dss != dss) {
         s->has_dss = 1; s->dss = dss;
-        [enc setDepthStencilState:dss];
+        b->imp_renc_set_dss(enc, @selector(setDepthStencilState:), dss);
       } else {
         b->state_skip_count++;
       }
       if (!s->has_stencil_ref || s->stencil_ref != body->stencil_ref) {
         s->has_stencil_ref = 1; s->stencil_ref = body->stencil_ref;
-        [enc setStencilReferenceValue:body->stencil_ref];
+        b->imp_renc_set_sref(enc, @selector(setStencilReferenceValue:), body->stencil_ref);
       } else {
         b->state_skip_count++;
       }
@@ -5531,7 +5624,7 @@ wmt4_encode_render_commands(
         break;
       }
       s->has_dss = 1; s->dss = dss;
-      [enc setDepthStencilState:dss];
+      b->imp_renc_set_dss(enc, @selector(setDepthStencilState:), dss);
       break;
     }
     case WMTRenderCommandSetRasterizerState: {
@@ -5574,7 +5667,7 @@ wmt4_encode_render_commands(
         break;
       }
       s->has_single_viewport = 1; s->has_viewports = 0; s->single_viewport = u.dst;
-      [enc setViewport:u.dst];
+      b->imp_renc_set_vp(enc, @selector(setViewport:), u.dst);
       break;
     }
     case WMTRenderCommandSetScissorRects: {
@@ -5593,7 +5686,7 @@ wmt4_encode_render_commands(
         break;
       }
       s->has_single_scissor = 1; s->has_scissors = 0; s->single_scissor = u.dst;
-      [enc setScissorRect:u.dst];
+      b->imp_renc_set_sr(enc, @selector(setScissorRect:), u.dst);
       break;
     }
     case WMTRenderCommandSetBlendFactorAndStencilRef: {
@@ -5608,7 +5701,7 @@ wmt4_encode_render_commands(
       }
       if (!s->has_stencil_ref || s->stencil_ref != body->stencil_ref) {
         s->has_stencil_ref = 1; s->stencil_ref = body->stencil_ref;
-        [enc setStencilReferenceValue:body->stencil_ref];
+        b->imp_renc_set_sref(enc, @selector(setStencilReferenceValue:), body->stencil_ref);
       } else {
         b->state_skip_count++;
       }
@@ -5633,7 +5726,7 @@ wmt4_encode_render_commands(
         break;
       }
       s->has_stencil_ref = 1; s->stencil_ref = body->stencil_ref;
-      [enc setStencilReferenceValue:body->stencil_ref];
+      b->imp_renc_set_sref(enc, @selector(setStencilReferenceValue:), body->stencil_ref);
       break;
     }
     case WMTRenderCommandSetVisibilityMode: {
@@ -5644,12 +5737,10 @@ wmt4_encode_render_commands(
     }
     case WMTRenderCommandDraw: {
       struct wmtcmd_render_draw *body = (struct wmtcmd_render_draw *)next;
-      wmt4_flush_render_tables(slot, enc, s);
-      [enc drawPrimitives:(MTLPrimitiveType)body->primitive_type
-              vertexStart:body->vertex_start
-              vertexCount:body->vertex_count
-            instanceCount:body->instance_count
-             baseInstance:body->base_instance];
+      wmt4_flush_render_tables(b, slot, enc, s);
+      b->imp_renc_draw(enc, @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:),
+                       (MTLPrimitiveType)body->primitive_type, body->vertex_start, body->vertex_count,
+                       body->instance_count, body->base_instance);
       break;
     }
     case WMTRenderCommandDrawIndexed: {
@@ -5657,22 +5748,18 @@ wmt4_encode_render_commands(
       id<MTLBuffer> ib = (id<MTLBuffer>)body->index_buffer;
       if (ib) wmt4_rs_ensure(b, ib);
       NSUInteger ib_len = (ib && ib.length > body->index_buffer_offset) ? (ib.length - body->index_buffer_offset) : 0;
-      wmt4_flush_render_tables(slot, enc, s);
-      [enc drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
-                      indexCount:body->index_count
-                       indexType:(MTLIndexType)body->index_type
-                     indexBuffer:(ib ? ib.gpuAddress + body->index_buffer_offset : 0)
-               indexBufferLength:ib_len
-                   instanceCount:body->instance_count
-                      baseVertex:body->base_vertex
-                    baseInstance:body->base_instance];
+      wmt4_flush_render_tables(b, slot, enc, s);
+      b->imp_renc_draw_idx(enc, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:instanceCount:baseVertex:baseInstance:),
+                           (MTLPrimitiveType)body->primitive_type, body->index_count, (MTLIndexType)body->index_type,
+                           (ib ? ib.gpuAddress + body->index_buffer_offset : 0), ib_len,
+                           body->instance_count, body->base_vertex, body->base_instance);
       break;
     }
     case WMTRenderCommandDrawIndirect: {
       struct wmtcmd_render_draw_indirect *body = (struct wmtcmd_render_draw_indirect *)next;
       id<MTLBuffer> ab = (id<MTLBuffer>)body->indirect_args_buffer;
       if (ab) wmt4_rs_ensure(b, ab);
-      wmt4_flush_render_tables(slot, enc, s);
+      wmt4_flush_render_tables(b, slot, enc, s);
       [enc drawPrimitives:(MTLPrimitiveType)body->primitive_type
            indirectBuffer:(ab ? ab.gpuAddress + body->indirect_args_offset : 0)];
       break;
@@ -5684,7 +5771,7 @@ wmt4_encode_render_commands(
       if (ib) wmt4_rs_ensure(b, ib);
       if (ab) wmt4_rs_ensure(b, ab);
       NSUInteger ib_len = (ib && ib.length > body->index_buffer_offset) ? (ib.length - body->index_buffer_offset) : 0;
-      wmt4_flush_render_tables(slot, enc, s);
+      wmt4_flush_render_tables(b, slot, enc, s);
       [enc drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
                        indexType:(MTLIndexType)body->index_type
                      indexBuffer:(ib ? ib.gpuAddress + body->index_buffer_offset : 0)
@@ -5694,7 +5781,7 @@ wmt4_encode_render_commands(
     }
     case WMTRenderCommandDrawMeshThreadgroups: {
       struct wmtcmd_render_draw_meshthreadgroups *body = (struct wmtcmd_render_draw_meshthreadgroups *)next;
-      wmt4_flush_render_tables(slot, enc, s);
+      wmt4_flush_render_tables(b, slot, enc, s);
       [enc drawMeshThreadgroups:MTLSizeMake(body->threadgroup_per_grid.width, body->threadgroup_per_grid.height, body->threadgroup_per_grid.depth)
           threadsPerObjectThreadgroup:MTLSizeMake(body->object_threadgroup_size.width, body->object_threadgroup_size.height, body->object_threadgroup_size.depth)
             threadsPerMeshThreadgroup:MTLSizeMake(body->mesh_threadgroup_size.width, body->mesh_threadgroup_size.height, body->mesh_threadgroup_size.depth)];
@@ -5704,7 +5791,7 @@ wmt4_encode_render_commands(
       struct wmtcmd_render_draw_meshthreadgroups_indirect *body = (struct wmtcmd_render_draw_meshthreadgroups_indirect *)next;
       id<MTLBuffer> ab = (id<MTLBuffer>)body->indirect_args_buffer;
       if (ab) wmt4_rs_ensure(b, ab);
-      wmt4_flush_render_tables(slot, enc, s);
+      wmt4_flush_render_tables(b, slot, enc, s);
       [enc drawMeshThreadgroupsWithIndirectBuffer:(ab ? ab.gpuAddress + body->indirect_args_offset : 0)
                       threadsPerObjectThreadgroup:MTLSizeMake(body->object_threadgroup_size.width, body->object_threadgroup_size.height, body->object_threadgroup_size.depth)
                         threadsPerMeshThreadgroup:MTLSizeMake(body->mesh_threadgroup_size.width, body->mesh_threadgroup_size.height, body->mesh_threadgroup_size.depth)];
@@ -5732,13 +5819,13 @@ wmt4_encode_render_commands(
     }
     case WMTRenderCommandDispatchThreadsPerTile: {
       struct wmtcmd_render_dispatch_threads_per_tile *body = (struct wmtcmd_render_dispatch_threads_per_tile *)next;
-      wmt4_flush_render_tables(slot, enc, s);
+      wmt4_flush_render_tables(b, slot, enc, s);
       [enc dispatchThreadsPerTile:MTLSizeMake(body->width, body->height, 1)];
       break;
     }
     case WMTRenderCommandExecuteCommandsInBuffer: {
       struct wmtcmd_render_executecommands *body = (struct wmtcmd_render_executecommands *)next;
-      wmt4_flush_render_tables(slot, enc, s);
+      wmt4_flush_render_tables(b, slot, enc, s);
       [enc executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
                          withRange:NSMakeRange(body->location, body->length)];
       break;
@@ -5993,25 +6080,30 @@ _WMT4Backend_create(void *obj) {
     if (!b)
       return STATUS_SUCCESS;
     b->device = [dev retain];
+    b->rpd_scratch = [[MTL4RenderPassDescriptor alloc] init];
     b->queue = [dev newMTL4CommandQueue];
     if (!b->queue) {
       [b->device release];
       free(b);
       return STATUS_SUCCESS;
     }
-    b->slot_count = (params->max_inflight >= 2 && params->max_inflight <= WMT4_MAX_SLOTS) ? params->max_inflight : 4;
+    b->slot_count = (params->max_inflight >= 2 && params->max_inflight <= WMT4_MAX_SLOTS) ? params->max_inflight : WMT4_MAX_SLOTS;
     if (params->residency_set) {
       b->external_rs = [(id<MTLResidencySet>)params->residency_set retain];
       [b->queue addResidencySet:b->external_rs];
     }
-    MTLResidencySetDescriptor *rsd = [[MTLResidencySetDescriptor alloc] init];
-    rsd.label = @"MaltDXMT4FallbackRS";
-    rsd.initialCapacity = 512;
-    NSError *err = nil;
-    b->fallback_rs = [dev newResidencySetWithDescriptor:rsd error:&err];
-    [rsd release];
-    if (b->fallback_rs)
-      [b->queue addResidencySet:b->fallback_rs];
+    const char *drs_env = getenv("DXMT_M4_DEBUG_RS");
+    b->debug_rs = (drs_env && strcmp(drs_env, "1") == 0);
+    if (b->debug_rs) {
+      MTLResidencySetDescriptor *rsd = [[MTLResidencySetDescriptor alloc] init];
+      rsd.label = @"MaltDXMT4FallbackRS";
+      rsd.initialCapacity = 512;
+      NSError *err = nil;
+      b->fallback_rs = [dev newResidencySetWithDescriptor:rsd error:&err];
+      [rsd release];
+      if (b->fallback_rs)
+        [b->queue addResidencySet:b->fallback_rs];
+    }
 
     MTL4ArgumentTableDescriptor *atd = [[MTL4ArgumentTableDescriptor alloc] init];
     atd.maxBufferBindCount = 31;
@@ -6028,14 +6120,18 @@ _WMT4Backend_create(void *obj) {
       b->slots[i].mesh_table = [dev newArgumentTableWithDescriptor:atd error:nil];
       b->slots[i].cs_table = [dev newArgumentTableWithDescriptor:atd error:nil];
       b->slots[i].inline_buf = [dev newBufferWithLength:WMT4_INLINE_BUF_SIZE options:MTLResourceStorageModeShared];
-      if (b->slots[i].inline_buf && b->fallback_rs)
-        [b->fallback_rs addAllocation:b->slots[i].inline_buf];
+      if (b->slots[i].inline_buf && b->external_rs)
+        [b->external_rs addAllocation:b->slots[i].inline_buf];
       b->slots[i].sem = dispatch_semaphore_create(1);
       atomic_init(&b->slots[i].last_error, 0);
     }
     [atd release];
-    if (b->fallback_rs)
-      [b->fallback_rs commit];
+    if (b->external_rs)
+      [b->external_rs commit];
+    if (b->slot_count > 0 && b->slots[0].vs_table)
+      wmt4_cache_table_imps(b, b->slots[0].vs_table);
+    atomic_init(&b->gpu_ns_total, 0);
+    atomic_init(&b->gpu_commit_count, 0);
     const char *env = getenv("DXMT_METAL4");
     b->trace = (env && strcmp(env, "trace") == 0);
     params->ret = (obj_handle_t)b;
@@ -6059,6 +6155,8 @@ _WMT4Backend_destroy(void *obj) {
       }
       wmt4_slot_clear_temps(&b->slots[i]);
       free(b->slots[i].temp_bufs.items);
+      if (b->slots[i].inline_buf && b->external_rs)
+        [b->external_rs removeAllocation:b->slots[i].inline_buf];
       [b->slots[i].inline_buf release];
       [b->slots[i].cs_table release];
       [b->slots[i].mesh_table release];
@@ -6068,16 +6166,25 @@ _WMT4Backend_destroy(void *obj) {
       [b->slots[i].cmdbuf release];
       [b->slots[i].allocator release];
     }
+    uint64_t gcnt = atomic_load_explicit(&b->gpu_commit_count, memory_order_relaxed);
+    uint64_t gns = atomic_load_explicit(&b->gpu_ns_total, memory_order_relaxed);
+    if (b->trace || gcnt > 0) {
+      fprintf(stderr, "[dxmt-m4-gpu] commits=%llu avgGpuCommitMs=%.3f\n",
+              (unsigned long long)gcnt, gcnt ? (double)gns / (double)gcnt / 1e6 : 0.0);
+      fflush(stderr);
+    }
     free(b->rs_seen.keys);
     if (b->fallback_rs) {
       [b->queue removeResidencySet:b->fallback_rs];
       [b->fallback_rs release];
     }
     if (b->external_rs) {
+      [b->external_rs commit];
       [b->queue removeResidencySet:b->external_rs];
       [b->external_rs release];
     }
     [b->queue release];
+    [b->rpd_scratch release];
     [b->device release];
     free(b);
   }
@@ -6085,17 +6192,19 @@ _WMT4Backend_destroy(void *obj) {
   return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_WMT4Backend_submitBatch(void *obj) {
-  struct unixcall_wmt4_submit_batch *params = obj;
-  params->ret_status = 0;
+static uint32_t
+wmt4_submit_batch_core(
+    obj_handle_t backend_handle, const struct WMTBatchPassDesc *passes, uint32_t count,
+    const struct WMT4EventWait *waits, uint32_t wait_count,
+    obj_handle_t signal_event, uint64_t signal_value,
+    obj_handle_t completion_monitor, uint64_t completion_seq
+) {
+  uint32_t ret_status = 0;
 #if defined(MAC_OS_VERSION_26_0)
   if (@available(macOS 26.0, *)) {
-    struct wmt4_backend *b = (struct wmt4_backend *)params->backend;
-    const struct WMTBatchPassDesc *passes = WMT_HOSTPTR(params->passes.ptr);
-    uint32_t count = params->pass_count;
-    if (!b || !passes || count == 0)
-      return STATUS_SUCCESS;
+    struct wmt4_backend *b = (struct wmt4_backend *)backend_handle;
+    if (!b || (count == 0 && !signal_event && !completion_monitor))
+      return 0;
 
     @autoreleasepool {
       uint32_t si = (uint32_t)(b->submit_count % b->slot_count);
@@ -6105,8 +6214,7 @@ _WMT4Backend_submitBatch(void *obj) {
       uint64_t alloc_sz = [slot->allocator allocatedSize];
       if (alloc_sz > b->max_alloc_bytes)
         b->max_alloc_bytes = alloc_sz;
-      const struct WMT4EventWait *waits = WMT_HOSTPTR(params->waits.ptr);
-      for (uint32_t w = 0; w < params->wait_count; w++) {
+      for (uint32_t w = 0; w < wait_count; w++) {
         if (waits[w].event)
           [b->queue waitForEvent:(id<MTLEvent>)waits[w].event value:waits[w].value];
       }
@@ -6141,9 +6249,9 @@ _WMT4Backend_submitBatch(void *obj) {
           if (rinfo->visibility_buffer) wmt4_rs_ensure(b, (id<MTLBuffer>)rinfo->visibility_buffer);
 
           uint32_t splits = count_render_splits(cmd_head);
-          MTL4RenderPassDescriptor *desc = wmt4_build_render_pass_descriptor(rinfo, 0, splits > 0 ? 1 : 0);
+          MTL4RenderPassDescriptor *desc = wmt4_fill_render_pass_descriptor(b, rinfo, 0, splits > 0 ? 1 : 0);
           id<MTL4RenderCommandEncoder> enc = [slot->cmdbuf renderCommandEncoderWithDescriptor:desc];
-          [desc release];
+          wmt4_cache_renc_imps(b, enc);
           for (uint32_t f = 0; f < p->wait_fences_pre_count; f++)
             [enc waitForFence:(id<MTLFence>)w_pre[f]
           beforeEncoderStages:(MTLStageVertex | MTLStageObject | MTLStageMesh)];
@@ -6307,29 +6415,66 @@ _WMT4Backend_submitBatch(void *obj) {
         b->fallback_rs_dirty = 0;
       }
 
+      malt_completion_monitor_t *mon = (malt_completion_monitor_t *)completion_monitor;
+      if (mon)
+        malt_completion_monitor_retain(mon);
       dispatch_semaphore_t sem = slot->sem;
       _Atomic uint32_t *err_slot = &slot->last_error;
+      _Atomic uint64_t *gpu_ns_ptr = &b->gpu_ns_total;
+      _Atomic uint64_t *gpu_cnt_ptr = &b->gpu_commit_count;
       MTL4CommitOptions *opts = [[MTL4CommitOptions alloc] init];
       [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        uint32_t st = fb.error ? (uint32_t)MTLCommandBufferStatusError : (uint32_t)MTLCommandBufferStatusCompleted;
         if (fb.error) {
           atomic_store_explicit(err_slot, 1u, memory_order_release);
           fprintf(stderr, "[dxmt-m4] GPU commit error: %s\n", fb.error.localizedDescription.UTF8String);
           fflush(stderr);
+        } else if (fb.GPUEndTime > fb.GPUStartTime) {
+          uint64_t ns = (uint64_t)((fb.GPUEndTime - fb.GPUStartTime) * 1e9);
+          atomic_fetch_add_explicit(gpu_ns_ptr, ns, memory_order_relaxed);
+          atomic_fetch_add_explicit(gpu_cnt_ptr, 1, memory_order_relaxed);
+        }
+        if (mon) {
+          malt_completion_monitor_push(mon, completion_seq, fb.GPUStartTime, fb.GPUEndTime, st);
+          malt_completion_monitor_release(mon);
         }
         dispatch_semaphore_signal(sem);
       }];
       id<MTL4CommandBuffer> cb = slot->cmdbuf;
       [b->queue commit:&cb count:1 options:opts];
       [opts release];
-      if (params->signal_event)
-        [b->queue signalEvent:(id<MTLEvent>)params->signal_event value:params->signal_value];
+      if (signal_event)
+        [b->queue signalEvent:(id<MTLEvent>)signal_event value:signal_value];
 
       b->submit_count++;
       b->pass_count += count;
-      params->ret_status = atomic_exchange_explicit(&slot->last_error, 0u, memory_order_acquire);
+      ret_status = atomic_exchange_explicit(&slot->last_error, 0u, memory_order_acquire);
     }
   }
 #endif
+  return ret_status;
+}
+
+static NTSTATUS
+_WMT4Backend_submitBatch(void *obj) {
+  struct unixcall_wmt4_submit_batch *params = obj;
+  params->ret_status = wmt4_submit_batch_core(
+      params->backend, WMT_HOSTPTR(params->passes.ptr), params->pass_count,
+      WMT_HOSTPTR(params->waits.ptr), params->wait_count,
+      params->signal_event, params->signal_value, NULL_OBJECT_HANDLE, 0
+  );
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_WMT4Backend_submitBatchEx(void *obj) {
+  struct unixcall_wmt4_submit_batch_ex *params = obj;
+  params->ret_status = wmt4_submit_batch_core(
+      params->backend, WMT_HOSTPTR(params->passes.ptr), params->pass_count,
+      WMT_HOSTPTR(params->waits.ptr), params->wait_count,
+      params->signal_event, params->signal_value,
+      params->completion_monitor, params->completion_seq
+  );
   return STATUS_SUCCESS;
 }
 
@@ -6519,6 +6664,7 @@ const void *__wine_unix_call_funcs[] = {
     &_WMT4Backend_destroy,
     &_WMT4Backend_submitBatch,
     &_WMT4Backend_getInfo,
+    &_WMT4Backend_submitBatchEx,
 };
 
 #ifndef DXMT_NATIVE
@@ -6683,5 +6829,6 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_WMT4Backend_destroy,
     &_WMT4Backend_submitBatch,
     &_WMT4Backend_getInfo,
+    &_WMT4Backend_submitBatchEx,
 };
 #endif

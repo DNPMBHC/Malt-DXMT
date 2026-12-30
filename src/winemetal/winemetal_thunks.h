@@ -494,6 +494,20 @@ struct unixcall_wmt4_get_info {
   struct WMTMemoryPointer info;
 };
 
+struct unixcall_wmt4_submit_batch_ex {
+  obj_handle_t backend;
+  struct WMTMemoryPointer passes;
+  uint32_t pass_count;
+  uint32_t wait_count;
+  struct WMTMemoryPointer waits;
+  obj_handle_t signal_event;
+  uint64_t signal_value;
+  obj_handle_t completion_monitor;
+  uint64_t completion_seq;
+  uint32_t ret_status;
+  uint32_t reserved;
+};
+
 #pragma pack(pop)
 
 #endif
