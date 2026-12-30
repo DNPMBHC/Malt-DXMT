@@ -508,6 +508,23 @@ struct unixcall_wmt4_submit_batch_ex {
   uint32_t reserved;
 };
 
+struct unixcall_wmt4_create_counter_heap {
+  obj_handle_t backend;
+  uint32_t count;
+  uint32_t reserved;
+  obj_handle_t ret;
+};
+
+struct unixcall_wmt4_resolve_counter_heap {
+  obj_handle_t device;
+  obj_handle_t heap;
+  uint32_t start;
+  uint32_t count;
+  struct WMTMemoryPointer out_ns;
+  uint32_t ret_ok;
+  uint32_t reserved;
+};
+
 #pragma pack(pop)
 
 #endif

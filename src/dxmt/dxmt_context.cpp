@@ -1241,9 +1241,11 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer &cmdbuf, uint64_t seqI
     if (!cmdbuf.handle)
       cmdbuf = queue_.createLegacyCommandBuffer();
   };
-  if (timestamp_state_.hasPendingSamples())
-    ensure_legacy_cmdbuf();
-  readbacks.timestamp = timestamp_state_.flush(cmdbuf);
+  if (timestamp_state_.hasPendingSamples()) {
+    if (m4_backend_ == NULL_OBJECT_HANDLE)
+      ensure_legacy_cmdbuf();
+  }
+  readbacks.timestamp = timestamp_state_.flush(cmdbuf, m4_backend_);
 
   std::vector<WMTBatchPassDesc> batch;
   std::vector<EncoderData *> deferred_destroy;
@@ -2042,7 +2044,14 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer &cmdbuf, uint64_t seqI
     }
     case EncoderType::SampleTimestamp: {
       auto data = static_cast<SampleTimestampData *>(current);
-      if (auto readback = readbacks.timestamp.get(); readback->sampleBuffer()) {
+      if (auto readback = readbacks.timestamp.get(); readback && readback->m4Heap() != NULL_OBJECT_HANDLE &&
+                                                     m4_backend_ != NULL_OBJECT_HANDLE && !chunk_uses_legacy) {
+        WMTBatchPassDesc bp{};
+        bp.type = WMTBatchPassTimestamp;
+        bp.event = readback->m4Heap();
+        bp.event_value = data->readback_index;
+        batch.push_back(bp);
+      } else if (auto readback = readbacks.timestamp.get(); readback && readback->sampleBuffer()) {
         enter_legacy();
 
         WMTSampleBufferAttachmentInfo sample_buffer_info{};

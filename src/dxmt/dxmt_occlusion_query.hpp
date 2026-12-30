@@ -264,11 +264,14 @@ private:
 class TimestampReadbackCBuf {
 public:
   TimestampReadbackCBuf(
-      WMT::Device device, WMT::CommandBuffer cmdbuf, uint64_t num_samples, TimestampQueryList &&queries
+      WMT::Device device, WMT::CommandBuffer cmdbuf, uint64_t num_samples, TimestampQueryList &&queries,
+      obj_handle_t m4_heap = NULL_OBJECT_HANDLE
   ) :
       queries_(std::move(queries)),
       num_samples_(num_samples),
-      cmdbuf_(cmdbuf) {}
+      device_(device),
+      cmdbuf_(cmdbuf),
+      m4_heap_(m4_heap) {}
 
   ~TimestampReadbackCBuf() {
     // TODO: small_vector opt
@@ -281,8 +284,24 @@ public:
     destruction
     */
     thread_local uint64_t latest_ts_on_finish_thread = 0;
-    latest_ts_on_finish_thread = std::max(cmdbuf_.gpuEndTime(), latest_ts_on_finish_thread);
-    std::fill(results.begin(), results.end(), latest_ts_on_finish_thread);
+    if (m4_heap_ != NULL_OBJECT_HANDLE) {
+      if (WMT4CounterHeap_resolve(device_.handle, m4_heap_, 0, static_cast<uint32_t>(num_samples_), results.data())) {
+        for (uint64_t i = 0; i < num_samples_; i++) {
+          if (results[i] > latest_ts_on_finish_thread)
+            latest_ts_on_finish_thread = results[i];
+          else
+            results[i] = latest_ts_on_finish_thread;
+        }
+      } else {
+        std::fill(results.begin(), results.end(), latest_ts_on_finish_thread);
+      }
+      NSObject_release(m4_heap_);
+      m4_heap_ = NULL_OBJECT_HANDLE;
+    } else {
+      if (cmdbuf_.handle)
+        latest_ts_on_finish_thread = std::max(cmdbuf_.gpuEndTime(), latest_ts_on_finish_thread);
+      std::fill(results.begin(), results.end(), latest_ts_on_finish_thread);
+    }
     for (const auto &[query, sample_index] : queries_) {
       query->issue(results[sample_index]);
     }
@@ -296,13 +315,20 @@ public:
     return {};
   };
 
+  obj_handle_t
+  m4Heap() const noexcept {
+    return m4_heap_;
+  }
+
 private:
   TimestampQueryList queries_;
   uint64_t num_samples_;
+  WMT::Device device_;
   WMT::CommandBuffer cmdbuf_;
+  obj_handle_t m4_heap_ = NULL_OBJECT_HANDLE;
 };
 
-// compile-time: choose a timestamp impl: SBuf (sample buffer) or CBuf (command buffer `gpuEndTime`)
+// compile-time: choose a timestamp impl: SBuf (sample buffer) or CBuf (command buffer `gpuEndTime` / MTL4CounterHeap)
 using TimestampReadback = TimestampReadbackCBuf;
 
 class TimestampQueryState {
@@ -324,11 +350,15 @@ public:
   bool hasPendingSamples() const noexcept { return num_samples_ > 0; }
 
   std::unique_ptr<TimestampReadback>
-  flush(WMT::CommandBuffer cmdbuf) {
+  flush(WMT::CommandBuffer cmdbuf, obj_handle_t m4_backend = NULL_OBJECT_HANDLE) {
     if (num_samples_ == 0)
       return {};
 
-    auto ret = std::make_unique<TimestampReadback>(device_, cmdbuf, num_samples_, std::move(queries_));
+    obj_handle_t m4_heap = NULL_OBJECT_HANDLE;
+    if (m4_backend != NULL_OBJECT_HANDLE && !cmdbuf.handle) {
+      m4_heap = WMT4Backend_createCounterHeap(m4_backend, static_cast<uint32_t>(num_samples_));
+    }
+    auto ret = std::make_unique<TimestampReadback>(device_, cmdbuf, num_samples_, std::move(queries_), m4_heap);
     num_samples_ = 0;
     queries_ = {};
     return ret;

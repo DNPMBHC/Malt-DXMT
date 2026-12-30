@@ -3043,6 +3043,8 @@ _MTLCommandBuffer_encodeBatch(void *obj) {
       case WMTBatchPassWaitEvent:
         [cmdbuf encodeWaitForEvent:(id<MTLEvent>)p->event value:p->event_value];
         break;
+      case WMTBatchPassTimestamp:
+        break;
       }
     }
   }
@@ -7533,6 +7535,13 @@ wmt4_submit_batch_core(
           }
           [b->queue waitForEvent:(id<MTLEvent>)p->event value:p->event_value];
           break;
+        case WMTBatchPassTimestamp:
+          if (open_ce) { [open_ce endEncoding]; open_ce = nil; }
+          if (p->event) {
+            [slot->cmdbuf writeTimestampIntoHeap:(id<MTL4CounterHeap>)p->event atIndex:(NSUInteger)p->event_value];
+            cb_has_work = 1;
+          }
+          break;
         }
       }
       if (open_ce) { [open_ce endEncoding]; open_ce = nil; }
@@ -7625,6 +7634,63 @@ _WMT4Backend_getInfo(void *obj) {
       info->state_skip_count = b->state_skip_count;
       info->fallback_residency_adds = b->fallback_rs_adds;
       info->max_allocator_bytes = b->max_alloc_bytes;
+    }
+  }
+#endif
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_WMT4Backend_createCounterHeap(void *obj) {
+  struct unixcall_wmt4_create_counter_heap *params = obj;
+  params->ret = NULL_OBJECT_HANDLE;
+#if defined(MAC_OS_VERSION_26_0)
+  if (@available(macOS 26.0, *)) {
+    struct wmt4_backend *b = (struct wmt4_backend *)params->backend;
+    if (!b || !b->device || params->count == 0)
+      return STATUS_SUCCESS;
+    MTL4CounterHeapDescriptor *hd = [[MTL4CounterHeapDescriptor alloc] init];
+    hd.type = MTL4CounterHeapTypeTimestamp;
+    hd.count = params->count;
+    NSError *err = nil;
+    id<MTL4CounterHeap> heap = [b->device newCounterHeapWithDescriptor:hd error:&err];
+    [hd release];
+    if (heap) {
+      [heap invalidateCounterRange:NSMakeRange(0, params->count)];
+      params->ret = (obj_handle_t)heap;
+    }
+  }
+#endif
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_WMT4CounterHeap_resolve(void *obj) {
+  struct unixcall_wmt4_resolve_counter_heap *params = obj;
+  params->ret_ok = 0;
+#if defined(MAC_OS_VERSION_26_0)
+  if (@available(macOS 26.0, *)) {
+    id<MTLDevice> dev = (id<MTLDevice>)params->device;
+    id<MTL4CounterHeap> heap = (id<MTL4CounterHeap>)params->heap;
+    uint64_t *out_ns = WMT_HOSTPTR(params->out_ns.ptr);
+    if (!dev || !heap || !out_ns || params->count == 0)
+      return STATUS_SUCCESS;
+    if ((uint64_t)params->start + params->count > heap.count)
+      return STATUS_SUCCESS;
+    @autoreleasepool {
+      NSData *data = [heap resolveCounterRange:NSMakeRange(params->start, params->count)];
+      if (data && data.length >= (NSUInteger)params->count * sizeof(uint64_t)) {
+        const uint64_t *raw = (const uint64_t *)data.bytes;
+        uint64_t freq = [dev queryTimestampFrequency];
+        if (freq == 0)
+          freq = 1000000000ull;
+        for (uint32_t i = 0; i < params->count; i++) {
+          out_ns[i] = (freq == 1000000000ull)
+                          ? raw[i]
+                          : (uint64_t)((__uint128_t)raw[i] * 1000000000ull / freq);
+        }
+        params->ret_ok = 1;
+      }
     }
   }
 #endif
@@ -7793,6 +7859,8 @@ const void *__wine_unix_call_funcs[] = {
     &_WMT4Backend_submitBatch,
     &_WMT4Backend_getInfo,
     &_WMT4Backend_submitBatchEx,
+    &_WMT4Backend_createCounterHeap,
+    &_WMT4CounterHeap_resolve,
 };
 
 #ifndef DXMT_NATIVE
@@ -7958,5 +8026,7 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_WMT4Backend_submitBatch,
     &_WMT4Backend_getInfo,
     &_WMT4Backend_submitBatchEx,
+    &_WMT4Backend_createCounterHeap,
+    &_WMT4CounterHeap_resolve,
 };
 #endif

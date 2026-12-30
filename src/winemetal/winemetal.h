@@ -2214,6 +2214,7 @@ enum WMTBatchPassType : uint32_t {
   WMTBatchPassBlit = 2,
   WMTBatchPassSignalEvent = 3,
   WMTBatchPassWaitEvent = 4,
+  WMTBatchPassTimestamp = 5,
 };
 
 enum WMTBatchPassFlags : uint32_t {
@@ -2283,5 +2284,9 @@ WINEMETAL_API uint32_t WMT4Backend_submitBatchEx(
     obj_handle_t completion_monitor, uint64_t completion_seq
 );
 WINEMETAL_API void WMT4Backend_getInfo(obj_handle_t backend, struct WMT4BackendInfo *info);
+WINEMETAL_API obj_handle_t WMT4Backend_createCounterHeap(obj_handle_t backend, uint32_t count);
+WINEMETAL_API uint32_t WMT4CounterHeap_resolve(
+    obj_handle_t device, obj_handle_t heap, uint32_t start, uint32_t count, uint64_t *out_ns
+);
 
 #endif

@@ -1501,3 +1501,30 @@ WMT4Backend_submitBatchEx(
   UNIX_CALL(160, &params);
   return params.ret_status;
 }
+
+WINEMETAL_API obj_handle_t
+WMT4Backend_createCounterHeap(obj_handle_t backend, uint32_t count) {
+  struct unixcall_wmt4_create_counter_heap params;
+  params.backend = backend;
+  params.count = count;
+  params.reserved = 0;
+  params.ret = NULL_OBJECT_HANDLE;
+  UNIX_CALL(161, &params);
+  return params.ret;
+}
+
+WINEMETAL_API uint32_t
+WMT4CounterHeap_resolve(
+    obj_handle_t device, obj_handle_t heap, uint32_t start, uint32_t count, uint64_t *out_ns
+) {
+  struct unixcall_wmt4_resolve_counter_heap params;
+  params.device = device;
+  params.heap = heap;
+  params.start = start;
+  params.count = count;
+  WMT_MEMPTR_SET(params.out_ns, out_ns);
+  params.ret_ok = 0;
+  params.reserved = 0;
+  UNIX_CALL(162, &params);
+  return params.ret_ok;
+}
