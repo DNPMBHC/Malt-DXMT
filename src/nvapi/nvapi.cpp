@@ -6,7 +6,11 @@
 #include "util_string.hpp"
 #include "winemetal.h"
 #include "wsi_monitor.hpp"
+#include "util_d3dkmt.h"
 #include <string>
+#include <cstring>
+// FineWine: Direct3D 12 games call NvAPI_D3D12_* too; nvapi.h declares them when d3d12.h came first.
+#include <d3d12.h>
 #define __NVAPI_EMPTY_SAL
 #include "nvapi.h"
 #include "nvapi_interface.h"
@@ -294,6 +298,18 @@ NvAPI_EnumLogicalGPUs(NvLogicalGpuHandle nvGPUHandle[NVAPI_MAX_LOGICAL_GPUS], Nv
     nvGPUHandle[i] = (NvLogicalGpuHandle)devices.object(i).registryID();
   }
 
+  return NVAPI_OK;
+}
+
+// FineWine: Streamline asks for this before anything else about a GPU and gives up on the
+// adapter without it. A logical GPU is its one physical GPU here, as NvAPI_EnumLogicalGPUs
+// already has it.
+NVAPI_INTERFACE
+NvAPI_GetLogicalGPUFromPhysicalGPU(NvPhysicalGpuHandle hPhysicalGPU, NvLogicalGpuHandle *pLogicalGPU) {
+  if (!hPhysicalGPU || !pLogicalGPU)
+    return NVAPI_INVALID_ARGUMENT;
+
+  *pLogicalGPU = (NvLogicalGpuHandle)hPhysicalGPU;
   return NVAPI_OK;
 }
 
@@ -732,6 +748,9 @@ GetAdapterLuid(WMT::Device device) {
   /**
   TODO: duplicated impl in `dxgi_adapter.cpp`
   */
+  LUID wine_luid;
+  if (FineWineAdapterLuid(&wine_luid))
+    return wine_luid;
   return std::bit_cast<LUID>(__builtin_bswap64(device.registryID()));
 }
 
@@ -794,6 +813,166 @@ NvAPI_GPU_GetLogicalGpuInfo(NvLogicalGpuHandle hLogicalGpu, NV_LOGICAL_GPU_DATA 
 
   return NVAPI_OK;
 }
+
+// FineWine: what Direct3D 12 games ask NVAPI, answered for a GPU with no NVIDIA extensions. Direct3D
+// 12 is Wine's vkd3d or vkd3d-proton here, neither of which takes NVIDIA's shader extensions,
+// opacity micromaps or sphere primitives; options that would only switch those on are declined,
+// and options that change nothing succeed. The answers follow dxvk-nvapi's for vkd3d-proton
+// without NVIDIA's extensions.
+
+NVAPI_INTERFACE
+NvAPI_D3D12_SetCreatePipelineStateOptions(ID3D12Device5 *pDevice, const NVAPI_D3D12_SET_CREATE_PIPELINE_STATE_OPTIONS_PARAMS *pState) {
+  if (!pDevice || !pState)
+    return NVAPI_INVALID_ARGUMENT;
+  if (pState->version != NVAPI_D3D12_SET_CREATE_PIPELINE_STATE_OPTIONS_PARAMS_VER1)
+    return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+  // Every flag switches on a ray tracing primitive this GPU does not have.
+  return pState->flags ? NVAPI_NOT_SUPPORTED : NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_D3D12_IsNvShaderExtnOpCodeSupported(ID3D12Device *pDevice, NvU32 opCode, bool *pSupported) {
+  if (!pDevice || !pSupported)
+    return NVAPI_INVALID_ARGUMENT;
+  *pSupported = false;
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_D3D12_SetNvShaderExtnSlotSpace(IUnknown *pDev, NvU32 uavSlot, NvU32 uavSpace) {
+  if (!pDev)
+    return NVAPI_INVALID_ARGUMENT;
+  return NVAPI_NO_IMPLEMENTATION;
+}
+
+NVAPI_INTERFACE
+NvAPI_D3D12_SetNvShaderExtnSlotSpaceLocalThread(IUnknown *pDev, NvU32 uavSlot, NvU32 uavSpace) {
+  if (!pDev)
+    return NVAPI_INVALID_ARGUMENT;
+  return NVAPI_NO_IMPLEMENTATION;
+}
+
+NVAPI_INTERFACE
+NvAPI_D3D12_EnumerateMetaCommands(ID3D12Device *pDevice, NvU32 *pNumMetaCommands, NVAPI_META_COMMAND_DESC *pDescs) {
+  if (!pDevice || !pNumMetaCommands)
+    return NVAPI_INVALID_ARGUMENT;
+  *pNumMetaCommands = 0;
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_D3D12_GetGraphicsCapabilities(IUnknown *pDevice, NvU32 structVersion, NV_D3D12_GRAPHICS_CAPS *pGraphicsCaps) {
+  if (!pDevice || !pGraphicsCaps)
+    return NVAPI_INVALID_ARGUMENT;
+  if (structVersion != NV_D3D12_GRAPHICS_CAPS_VER1)
+    return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+  memset(pGraphicsCaps, 0, sizeof(*pGraphicsCaps));
+  // The streaming multiprocessor version of the GPU NvAPI_GPU_GetArchInfo reports (Ada, AD102).
+  pGraphicsCaps->majorSMVersion = 8;
+  pGraphicsCaps->minorSMVersion = 9;
+  pGraphicsCaps->bFastUAVClearSupported = 1;
+  pGraphicsCaps->bExclusiveScissorRectsSupported = 0;
+  pGraphicsCaps->bVariablePixelRateShadingSupported = 0;
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_D3D12_GetRaytracingCaps(ID3D12Device *pDevice, NVAPI_D3D12_RAYTRACING_CAPS_TYPE type, void *pData, size_t dataSize) {
+  if (!pDevice || !pData)
+    return NVAPI_INVALID_POINTER;
+  size_t size;
+  switch (type) {
+  case NVAPI_D3D12_RAYTRACING_CAPS_TYPE_THREAD_REORDERING:
+    size = sizeof(NVAPI_D3D12_RAYTRACING_THREAD_REORDERING_CAPS);
+    break;
+  case NVAPI_D3D12_RAYTRACING_CAPS_TYPE_OPACITY_MICROMAP:
+    size = sizeof(NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_CAPS);
+    break;
+  case NVAPI_D3D12_RAYTRACING_CAPS_TYPE_DISPLACEMENT_MICROMAP:
+    size = sizeof(NVAPI_D3D12_RAYTRACING_DISPLACEMENT_MICROMAP_CAPS);
+    break;
+  case NVAPI_D3D12_RAYTRACING_CAPS_TYPE_CLUSTER_OPERATIONS:
+    size = sizeof(NVAPI_D3D12_RAYTRACING_CLUSTER_OPERATIONS_CAPS);
+    break;
+  case NVAPI_D3D12_RAYTRACING_CAPS_TYPE_PARTITIONED_TLAS:
+    size = sizeof(NVAPI_D3D12_RAYTRACING_PARTITIONED_TLAS_CAPS);
+    break;
+  case NVAPI_D3D12_RAYTRACING_CAPS_TYPE_SPHERES:
+    size = sizeof(NVAPI_D3D12_RAYTRACING_SPHERES_CAPS);
+    break;
+  case NVAPI_D3D12_RAYTRACING_CAPS_TYPE_LINEAR_SWEPT_SPHERES:
+    size = sizeof(NVAPI_D3D12_RAYTRACING_LINEAR_SWEPT_SPHERES_CAPS);
+    break;
+  default:
+    return NVAPI_INVALID_ARGUMENT;
+  }
+  if (dataSize != size)
+    return NVAPI_INVALID_ARGUMENT;
+  // Every one of them is "none" (each enum's _CAP_NONE is 0).
+  memset(pData, 0, size);
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_D3D12_IsFatbinPTXSupported(ID3D12Device *pDevice, bool *isSupported) {
+  if (!pDevice || !isSupported)
+    return NVAPI_INVALID_ARGUMENT;
+  *isSupported = false;
+  return NVAPI_ERROR;
+}
+
+NVAPI_INTERFACE
+NvAPI_D3D12_CheckDriverMatchingIdentifierEx(ID3D12Device5 *pDevice, NVAPI_CHECK_DRIVER_MATCHING_IDENTIFIER_EX_PARAMS *pParams) {
+  if (!pDevice || !pParams)
+    return NVAPI_INVALID_ARGUMENT;
+  if (pParams->version != NVAPI_CHECK_DRIVER_MATCHING_IDENTIFIER_EX_PARAMS_VER1)
+    return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+  if (pParams->serializedDataType != NVAPI_D3D12_SERIALIZED_DATA_RAYTRACING_ACCELERATION_STRUCTURE_EX) {
+    pParams->checkStatus = D3D12_DRIVER_MATCHING_IDENTIFIER_UNSUPPORTED_TYPE;
+    return NVAPI_OK;
+  }
+  if (!pParams->pIdentifierToCheck)
+    return NVAPI_INVALID_ARGUMENT;
+  pParams->checkStatus = pDevice->CheckDriverMatchingIdentifier(
+      D3D12_SERIALIZED_DATA_RAYTRACING_ACCELERATION_STRUCTURE, pParams->pIdentifierToCheck
+  );
+  return NVAPI_OK;
+}
+
+// Reflex on a Direct3D 12 queue: nothing to do, as for the Direct3D 11 calls above.
+NVAPI_INTERFACE
+NvAPI_D3D12_NotifyOutOfBandCommandQueue(ID3D12CommandQueue *pCommandQueue, NV_OUT_OF_BAND_CQ_TYPE cqType) {
+  if (!pCommandQueue)
+    return NVAPI_INVALID_POINTER;
+  return NVAPI_OK;
+}
+
+NVAPI_INTERFACE
+NvAPI_D3D12_SetAsyncFrameMarker(ID3D12CommandQueue *pCommandQueue, NV_ASYNC_FRAME_MARKER_PARAMS *pParams) {
+  if (!pCommandQueue || !pParams)
+    return NVAPI_INVALID_POINTER;
+  if (pParams->version != NV_ASYNC_FRAME_MARKER_PARAMS_VER1)
+    return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+  return NVAPI_OK;
+}
+
+// Looked up by the names in nvapi_interface.h, so no id is written out twice.
+static const struct {
+  const char *name;
+  void *function;
+} finewine_d3d12_functions[] = {
+    {"NvAPI_D3D12_SetCreatePipelineStateOptions", (void *)&NvAPI_D3D12_SetCreatePipelineStateOptions},
+    {"NvAPI_D3D12_IsNvShaderExtnOpCodeSupported", (void *)&NvAPI_D3D12_IsNvShaderExtnOpCodeSupported},
+    {"NvAPI_D3D12_SetNvShaderExtnSlotSpace", (void *)&NvAPI_D3D12_SetNvShaderExtnSlotSpace},
+    {"NvAPI_D3D12_SetNvShaderExtnSlotSpaceLocalThread", (void *)&NvAPI_D3D12_SetNvShaderExtnSlotSpaceLocalThread},
+    {"NvAPI_D3D12_EnumerateMetaCommands", (void *)&NvAPI_D3D12_EnumerateMetaCommands},
+    {"NvAPI_D3D12_GetGraphicsCapabilities", (void *)&NvAPI_D3D12_GetGraphicsCapabilities},
+    {"NvAPI_D3D12_GetRaytracingCaps", (void *)&NvAPI_D3D12_GetRaytracingCaps},
+    {"NvAPI_D3D12_IsFatbinPTXSupported", (void *)&NvAPI_D3D12_IsFatbinPTXSupported},
+    {"NvAPI_D3D12_CheckDriverMatchingIdentifierEx", (void *)&NvAPI_D3D12_CheckDriverMatchingIdentifierEx},
+    {"NvAPI_D3D12_NotifyOutOfBandCommandQueue", (void *)&NvAPI_D3D12_NotifyOutOfBandCommandQueue},
+    {"NvAPI_D3D12_SetAsyncFrameMarker", (void *)&NvAPI_D3D12_SetAsyncFrameMarker},
+};
 
 extern "C" __cdecl void *nvapi_QueryInterface(NvU32 id) {
   switch (id) {
@@ -899,12 +1078,17 @@ extern "C" __cdecl void *nvapi_QueryInterface(NvU32 id) {
     return (void *)&NvAPI_GPU_GetAdapterIdFromPhysicalGpu;
   case 0x842b066e:
     return (void *)&NvAPI_GPU_GetLogicalGpuInfo;
+  case 0xadd604d1:
+    return (void *)&NvAPI_GetLogicalGPUFromPhysicalGPU;
   default:
     break;
   }
 
   for (auto &iface : nvapi_interface_table) {
     if (iface.id == id) {
+      for (auto &fw : finewine_d3d12_functions)
+        if (!strcmp(fw.name, iface.func))
+          return fw.function;
       ERR("nvapi: function ", iface.func, " not implemented");
       return nullptr;
     }

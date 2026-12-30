@@ -5,7 +5,9 @@
 
 namespace dxmt {
 
-constexpr int kDXMTShaderCacheVersion = AIRCONV_VERSION;
+// FineWine: its patches change what airconv makes, so shaders cached by a build without them
+// (or with fewer of them) must not be used: the last two digits count those patches
+constexpr int kDXMTShaderCacheVersion = AIRCONV_VERSION * 100 + 3;
 
 class ShaderCache {
 public:

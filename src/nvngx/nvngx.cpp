@@ -333,8 +333,12 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason,
 
   DisableThreadLibraryCalls(instance);
 
+  // FineWine: Direct3D 12 and Vulkan programs use this module without DXMT's DXGI being the
+  // one loaded (nvngx_moltenvk.cpp), so its vendor extension is not the only way in.
   if (FAILED(DXGIGetDebugInterface1(0, DXMT_NVEXT_GUID, nullptr))) {
-    return FALSE;
+    char enabled[8] = {};
+    if (!GetEnvironmentVariableA("FINEWINE_DLSS", enabled, sizeof(enabled)) || enabled[0] != '1')
+      return FALSE;
   }
 
   return TRUE;

@@ -1,5 +1,6 @@
 nvngx_src = [
   'nvngx.cpp',
+  'nvngx_moltenvk.cpp',
 ]
 
 nvngx_ld_args      = []

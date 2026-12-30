@@ -2,16 +2,23 @@
 #include "sqlite3.h"
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
+#include "finewine_window.h"
 
 @interface CacheReader : NSObject
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version;
-- (dispatch_data_t)get:(NSData *)key;
+- (dispatch_data_t)get:(const void *)key length:(uint64_t)length;
 @end
 
 @interface CacheWriter : NSObject
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version;
-- (void)set:(NSData *)key value:(dispatch_data_t)value;
+- (void)set:(const void *)key length:(uint64_t)key_length value:(dispatch_data_t)value;
 @end
+
+static inline int
+bind_cache_key(sqlite3_stmt *stmt, const void *key, uint64_t length) {
+  /* Match the NULL bytes pointer of an empty NSData. */
+  return sqlite3_bind_blob64(stmt, 1, length ? key : NULL, length, SQLITE_STATIC);
+}
 
 @interface CacheReader () {
   sqlite3 *_db;
@@ -66,18 +73,16 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
   return self;
 }
 
-- (dispatch_data_t)get:(NSData *)key {
-  sqlite3_reset(_stmt);
-  sqlite3_clear_bindings(_stmt);
-  sqlite3_bind_blob64(_stmt, 1, key.bytes, key.length, SQLITE_STATIC);
-
+- (dispatch_data_t)get:(const void *)key length:(uint64_t)length {
   dispatch_data_t result = nil;
-  if (sqlite3_step(_stmt) == SQLITE_ROW) {
+  if (bind_cache_key(_stmt, key, length) == SQLITE_OK && sqlite3_step(_stmt) == SQLITE_ROW) {
     const void *bytes = sqlite3_column_blob(_stmt, 0);
     int len = sqlite3_column_bytes(_stmt, 0);
     result = dispatch_data_create(bytes, len, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
   }
+  /* Reset ends the read transaction but does not unbind the borrowed key. */
   sqlite3_reset(_stmt);
+  sqlite3_clear_bindings(_stmt);
   return result;
 }
 
@@ -153,22 +158,20 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
   return self;
 }
 
-- (void)set:(NSData *)key value:(dispatch_data_t)value {
-  sqlite3_reset(_stmt);
-  sqlite3_clear_bindings(_stmt);
-  sqlite3_bind_blob64(_stmt, 1, key.bytes, key.length, SQLITE_STATIC);
-
+- (void)set:(const void *)key length:(uint64_t)key_length value:(dispatch_data_t)value {
   const void *bytes = NULL;
   size_t length = 0;
   dispatch_data_t flat = dispatch_data_create_map(value, &bytes, &length);
-  sqlite3_bind_blob64(_stmt, 2, bytes, length, SQLITE_STATIC);
 
-  if (sqlite3_step(_stmt) != SQLITE_DONE) {
+  if (bind_cache_key(_stmt, key, key_length) != SQLITE_OK ||
+      sqlite3_bind_blob64(_stmt, 2, bytes, length, SQLITE_STATIC) != SQLITE_OK ||
+      sqlite3_step(_stmt) != SQLITE_DONE) {
     NSLog(@"[CacheWriter] Failed to insert: %s", sqlite3_errmsg(_db));
   }
 
-  dispatch_release(flat);
   sqlite3_reset(_stmt);
+  sqlite3_clear_bindings(_stmt);
+  dispatch_release(flat);
 }
 
 - (void)dealloc {
@@ -184,7 +187,7 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
 int
 _CacheReader_alloc_init(void *obj) {
   struct unixcall_cache_alloc_init *params = obj;
-  NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
+  NSString *path = [[NSString alloc] initWithCString:WMT_HOSTPTR(params->path.ptr) encoding:NSUTF8StringEncoding];
   params->ret_cache = (obj_handle_t)[[CacheReader alloc] initWithPath:path version:params->version];
   [path release];
   return 0;
@@ -193,18 +196,15 @@ _CacheReader_alloc_init(void *obj) {
 int
 _CacheReader_get(void *obj) {
   struct unixcall_cache_get *params = obj;
-  NSData *key =
-      [[NSData alloc] initWithBytesNoCopy:(void *)params->key.ptr length:params->key_length freeWhenDone:false];
   CacheReader *reader = (CacheReader *)params->cache;
-  params->ret_data = (obj_handle_t)[reader get:key];
-  [key release];
+  params->ret_data = (obj_handle_t)[reader get:WMT_HOSTPTR(params->key.ptr) length:params->key_length];
   return 0;
 }
 
 int
 _CacheWriter_alloc_init(void *obj) {
   struct unixcall_cache_alloc_init *params = obj;
-  NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
+  NSString *path = [[NSString alloc] initWithCString:WMT_HOSTPTR(params->path.ptr) encoding:NSUTF8StringEncoding];
   params->ret_cache = (obj_handle_t)[[CacheWriter alloc] initWithPath:path version:params->version];
   [path release];
   return 0;
@@ -213,11 +213,8 @@ _CacheWriter_alloc_init(void *obj) {
 int
 _CacheWriter_set(void *obj) {
   struct unixcall_cache_set *params = obj;
-  NSData *key =
-      [[NSData alloc] initWithBytesNoCopy:(void *)params->key.ptr length:params->key_length freeWhenDone:false];
   CacheWriter *writer = (CacheWriter *)params->cache;
-  [writer set:key value:(dispatch_data_t)params->value_data];
-  [key release];
+  [writer set:WMT_HOSTPTR(params->key.ptr) length:params->key_length value:(dispatch_data_t)params->value_data];
   return 0;
 }
 
@@ -229,7 +226,7 @@ extern NSString* MTLGetShaderCachePath();
 int
 _WMTSetMetalShaderCachePath(void *obj) {
   struct unixcall_setmetalcachepath *params = obj;
-  NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
+  NSString *path = [[NSString alloc] initWithCString:WMT_HOSTPTR(params->path.ptr) encoding:NSUTF8StringEncoding];
   NSString *resolved_path = resolve_cache_dir(path, false);
   MTLSetShaderCachePath(resolved_path);
   params->ret_success = [MTLGetShaderCachePath() isEqualToString:resolved_path];

@@ -22,6 +22,7 @@
 #include "dxmt_dynamic.hpp"
 #include "dxmt_format.hpp"
 #include "d3d11_resource.hpp"
+#include "airconv_public.h"
 
 namespace dxmt {
 
@@ -197,6 +198,13 @@ public:
       size = finalDesc.Buffer.NumElements * format.BytesPerTexel;
       viewElementOffset = finalDesc.Buffer.FirstElement;
       viewElementWidth = finalDesc.Buffer.NumElements;
+      if (format.BytesPerTexel == 12) {
+        // FineWine: R32G32B32 has no Metal texel format and is an R32 view, so it is counted in
+        // texels from the start, and the shader is told to read three texels an element
+        // (airconv_public.h, DXMT_TBUFFER_THREE_COMPONENTS)
+        viewElementOffset = finalDesc.Buffer.FirstElement * 3;
+        viewElementWidth = finalDesc.Buffer.NumElements | DXMT_TBUFFER_THREE_COMPONENTS;
+      }
     }
 
     if (!ppView) {

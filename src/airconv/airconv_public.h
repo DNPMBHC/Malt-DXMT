@@ -36,6 +36,13 @@ enum SM50_BINDING_INDEX: uint32_t {
   SM50_BINDING_INDEX_STATIC_SAMPLERS = 1,
 };
 
+/*
+ * FineWine: set in the element count of a typed buffer view (the high 32 bits of its metadata)
+ * whose format has three 32-bit components. Metal has no such texel format, so the view is an
+ * R32 view and element i is the texels 3i, 3i+1 and 3i+2.
+ */
+#define DXMT_TBUFFER_THREE_COMPONENTS 0x80000000u
+
 enum MTL_SM50_SHADER_ARGUMENT_FLAG : uint32_t {
   MTL_SM50_SHADER_ARGUMENT_BUFFER = 1 << 0,
   MTL_SM50_SHADER_ARGUMENT_TEXTURE = 1 << 1,

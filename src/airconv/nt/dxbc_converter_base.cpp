@@ -1364,13 +1364,21 @@ Converter::operator()(const InstLoad &load) {
   llvm::Value *SampleIndex = nullptr;
   llvm::Constant *Offset = nullptr;
   llvm::Value *OOB = nullptr;
+  llvm::Value *TexelX = nullptr;
 
   switch (Tex->Logical) {
   case Texture::texture_buffer:
     Address = LoadOperand(load.src_address, kMaskComponentX);
     Offset = air.getInt(load.offsets[0]);
     OOB = ir.CreateICmpUGE(ir.CreateAdd(Address, Offset), DecodeTextureBufferElement(Tex->Metadata));
+    // FineWine: element i of a three-component view starts at texel 3i
+    Address = ir.CreateAdd(Address, Offset);
+    Offset = air.getInt(0);
+    Address = ir.CreateSelect(
+        DecodeTextureBufferThreeComponents(Tex->Metadata), ir.CreateMul(Address, air.getInt(3)), Address
+    );
     Address = ir.CreateAdd(Address, DecodeTextureBufferOffset(Tex->Metadata));
+    TexelX = Address;
     break;
   case Texture::texture1d:
     Address = LoadOperand(load.src_address, kMaskComponentX);
@@ -1418,6 +1426,15 @@ Converter::operator()(const InstLoad &load) {
   if (!Offset->isNullValue())
     Address = ir.CreateAdd(Address, Offset);
 
+  if (SampleIndex) {
+    // FineWine: a texture made with fewer samples than the game asked for (8x on a GPU that
+    // stops at 4) reads its last sample for an index past the ones it has.
+    auto LastSample = ir.CreateSub(
+        air.CreateTextureQuery(Tex->Texture, Tex->Handle, Texture::num_samples, ir.getInt32(0)), ir.getInt32(1)
+    );
+    SampleIndex = ir.CreateSelect(ir.CreateICmpUGT(SampleIndex, LastSample), LastSample, SampleIndex);
+  }
+
   if (OOB)
     Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
 
@@ -1426,7 +1443,45 @@ Converter::operator()(const InstLoad &load) {
   auto [Value, Residency] =
       air.CreateRead(Tex->Texture, Tex->Handle, Address, ArrayIndex, SampleIndex, LOD, Tex->GlobalCoherent);
 
+  if (TexelX)
+    Value = ReadTextureBufferThreeComponents(*Tex, TexelX, OOB, Value);
+
   StoreOperand(load.dst, MaskSwizzle(Value, GetMask(load.dst), Tex->Swizzle));
+}
+
+/**
+FineWine: a typed buffer view of R32G32B32_FLOAT, _UINT or _SINT is an R32 view in Metal (there is
+no three-component texel format), so the read above gave only x. When the view says so, y and z
+are the next two texels. The branch is the same for every thread of a draw.
+*/
+llvm::Value *
+Converter::ReadTextureBufferThreeComponents(
+    TextureResourceHandle &Tex, llvm::Value *TexelX, llvm::Value *OOB, llvm::Value *Value
+) {
+  auto Current = ir.GetInsertBlock();
+  auto ReadYZ = llvm::BasicBlock::Create(ir.getContext(), "tbuffer_read_yz", Current->getParent());
+  auto Done = llvm::BasicBlock::Create(ir.getContext(), "tbuffer_read_done", Current->getParent());
+
+  ir.CreateCondBr(DecodeTextureBufferThreeComponents(Tex.Metadata), ReadYZ, Done);
+  ir.SetInsertPoint(ReadYZ);
+
+  auto ValueXYZ = Value;
+  for (unsigned Component = 1; Component < 3; Component++) {
+    llvm::Value *Address = ir.CreateAdd(TexelX, air.getInt(Component));
+    Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
+    auto [Texel, Residency] =
+        air.CreateRead(Tex.Texture, Tex.Handle, Address, nullptr, nullptr, air.getInt(0), Tex.GlobalCoherent);
+    ValueXYZ = ir.CreateInsertElement(ValueXYZ, ir.CreateExtractElement(Texel, (uint64_t)0), Component);
+  }
+
+  auto ReadYZEnd = ir.GetInsertBlock();
+  ir.CreateBr(Done);
+  ir.SetInsertPoint(Done);
+
+  auto Phi = ir.CreatePHI(Value->getType(), 2);
+  Phi->addIncoming(Value, Current);
+  Phi->addIncoming(ValueXYZ, ReadYZEnd);
+  return Phi;
 }
 void
 Converter::operator()(const InstLoadUAVTyped &load) {

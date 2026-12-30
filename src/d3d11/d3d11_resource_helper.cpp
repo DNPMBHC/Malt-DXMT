@@ -432,10 +432,25 @@ CreateMTLTextureDescriptorInternal(
       }
     } else {
       if (SampleCount > 1) {
-        if (!pDevice->GetMTLDevice().supportsTextureSampleCount(SampleCount)) {
+        // FineWine: Apple GPUs stop at 4 samples. A game that asks for 8 without checking got
+        // no texture (and froze in Black Ops III); it gets the highest count below that the GPU
+        // has. Views and pipelines take the count from the Metal texture.
+        UINT Supported = SampleCount;
+        while (Supported > 1 && !pDevice->GetMTLDevice().supportsTextureSampleCount(Supported))
+          Supported >>= 1;
+        if (Supported < 2) {
           ERR("CreateMTLTextureDescriptorInternal: sample count ", SampleCount,
               " is not supported.");
           return E_INVALIDARG;
+        }
+        if (Supported != SampleCount) {
+          static bool warned = false;
+          if (!warned) {
+            WARN("CreateMTLTextureDescriptorInternal: sample count ", SampleCount,
+                 " is not supported, using ", Supported);
+            warned = true;
+          }
+          SampleCount = Supported;
         }
         if (ArraySize > 1) {
           pDescOut->type = WMTTextureType2DMultisampleArray;

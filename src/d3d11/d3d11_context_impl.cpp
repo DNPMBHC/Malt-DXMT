@@ -2645,7 +2645,8 @@ public:
 
   bool
   ValidateSetRenderTargets(
-      UINT NumRTVs, ID3D11RenderTargetView *const *ppRenderTargetViews, ID3D11DepthStencilView *pDepthStencilView
+      UINT NumRTVs, ID3D11RenderTargetView *const *ppRenderTargetViews, ID3D11DepthStencilView *pDepthStencilView,
+      bool *pTooLarge = nullptr
   ) {
     const MTL_RENDER_PASS_ATTACHMENT_DESC *ref = nullptr;
 
@@ -2666,16 +2667,24 @@ public:
         // TODO: render target type should be checked as well
         if (ref) {
           auto &props = rtv->description();
-          if (props.SampleCount != sample_count)
+          if (props.SampleCount != sample_count) {
+            WARN("OMSetRenderTargets: sample count ", props.SampleCount, " vs ", sample_count);
             return false;
+          }
           if (props.RenderTargetArrayLength != render_target_array_length) {
             // array length can be different only if either is 0 or 1
-            if (std::max(props.RenderTargetArrayLength, render_target_array_length) != 1)
+            if (std::max(props.RenderTargetArrayLength, render_target_array_length) != 1) {
+              WARN("OMSetRenderTargets: array length ", props.RenderTargetArrayLength, " vs ",
+                   render_target_array_length);
               return false;
+            }
           }
           // TODO: check all RTVs have the same size
-          if (width < props.Width || height < props.Height)
+          if (width < props.Width || height < props.Height) {
+            if (pTooLarge)
+              *pTooLarge = true;
             return false;
+          }
           // render_target_array_length will be 1 only if all render targets are array
           render_target_array_length = std::min(render_target_array_length, props.RenderTargetArrayLength);
           width = std::min(width, props.Width);
@@ -2841,9 +2850,24 @@ public:
     bool should_invalidate_pass = false;
 
     if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) {
-      if (!ValidateSetRenderTargets(NumRTVs, ppRenderTargetViews, pDepthStencilView)) {
-        WARN("OMSetRenderTargets: invalid render targets");
-        return;
+      bool too_large = false;
+      ID3D11DepthStencilView *pLeftOut = nullptr;
+      if (!ValidateSetRenderTargets(NumRTVs, ppRenderTargetViews, pDepthStencilView, &too_large)) {
+        // FineWine: a render target larger than the depth buffer (Black Ops III's upscaling
+        // pass). Windows draws such a pass; Metal needs every attachment to cover it. Draw it
+        // without the depth buffer rather than leave the old targets bound.
+        if (too_large && pDepthStencilView && ValidateSetRenderTargets(NumRTVs, ppRenderTargetViews, nullptr)) {
+          static bool warned = false;
+          if (!warned) {
+            WARN("OMSetRenderTargets: render target larger than the depth buffer, drawn without it");
+            warned = true;
+          }
+          pLeftOut = pDepthStencilView;
+          pDepthStencilView = nullptr;
+        } else {
+          WARN("OMSetRenderTargets: invalid render targets");
+          return;
+        }
       }
       auto &BoundRTVs = state_.OutputMerger.RTVs;
       constexpr unsigned RTVSlotCount = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
@@ -2876,6 +2900,7 @@ public:
         }
         state_.OutputMerger.DSV = nullptr;
       }
+      state_.OutputMerger.DSVLeftOut = static_cast<D3D11DepthStencilView *>(pLeftOut);
     }
 
     if (NumUAVs != D3D11_KEEP_UNORDERED_ACCESS_VIEWS) {
@@ -2953,6 +2978,8 @@ public:
     if (ppDepthStencilView) {
       if (state_.OutputMerger.DSV) {
         state_.OutputMerger.DSV->QueryInterface(IID_PPV_ARGS(ppDepthStencilView));
+      } else if (state_.OutputMerger.DSVLeftOut) {
+        state_.OutputMerger.DSVLeftOut->QueryInterface(IID_PPV_ARGS(ppDepthStencilView));
       } else {
         *ppDepthStencilView = nullptr;
       }

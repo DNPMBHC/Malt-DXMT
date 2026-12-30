@@ -715,15 +715,29 @@ convert_dxbc_vertex_hull_shader(
       ctx.air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
     }
 
+    llvm::GlobalVariable *workload_count = new llvm::GlobalVariable(
+        module, types._int, false, llvm::GlobalValue::InternalLinkage, llvm::UndefValue::get(types._int),
+        "workload_count", nullptr, llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
+    );
+    workload_count->setAlignment(llvm::Align(4));
+
+    // FineWine: clear the counter once for the whole threadgroup, before any patch adds to it.
+    // Each patch's first thread used to clear it right before adding its own workloads, so with
+    // two patches in a group one could clear what the other had already added and both wrote the
+    // same workload slots.
+    builder.CreateStore(builder.getInt32(0), workload_count);
+    air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
+
     /* populate patch constant output */
 
     auto write_patch_constant = llvm::BasicBlock::Create(context, "write_patch_constant", function);
+    auto workloads_written = llvm::BasicBlock::Create(context, "workloads_written", function);
     auto dispatch_mesh = llvm::BasicBlock::Create(context, "dispatch_mesh", function);
     auto real_return = llvm::BasicBlock::Create(context, "real_return", function);
 
     builder.CreateCondBr(
         builder.CreateICmp(llvm::CmpInst::ICMP_EQ, resource_map.thread_id_in_patch, builder.getInt32(0)),
-        write_patch_constant, real_return
+        write_patch_constant, workloads_written
     );
 
     builder.SetInsertPoint(write_patch_constant);
@@ -760,15 +774,6 @@ convert_dxbc_vertex_hull_shader(
       }
     };
 
-    llvm::GlobalVariable *workload_count = new llvm::GlobalVariable(
-        module, types._int, false, llvm::GlobalValue::InternalLinkage, llvm::UndefValue::get(types._int),
-        "workload_count", nullptr, llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
-    );
-    workload_count->setAlignment(llvm::Align(4));
-
-    // clear value
-    air.CreateAtomicRMW(llvm::AtomicRMWInst::And, workload_count, builder.getInt32(0));
-
     switch (pHullStage->tessellation_domain) {
     case microsoft::D3D11_SB_TESSELLATOR_DOMAIN_ISOLINE:
       // TESS TODO
@@ -794,9 +799,18 @@ convert_dxbc_vertex_hull_shader(
     }
     }
 
+    builder.CreateBr(workloads_written);
+
+    // FineWine: every patch of the group has added its workloads before the first one reads the
+    // count (it used to read it while another patch could still be adding)
+    builder.SetInsertPoint(workloads_written);
+    air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
     builder.CreateCondBr(
-        builder.CreateICmp(llvm::CmpInst::ICMP_EQ, patch_offset_in_group, builder.getInt32(0)), dispatch_mesh,
-        real_return
+        builder.CreateAnd(
+            builder.CreateICmp(llvm::CmpInst::ICMP_EQ, patch_offset_in_group, builder.getInt32(0)),
+            builder.CreateICmp(llvm::CmpInst::ICMP_EQ, resource_map.thread_id_in_patch, builder.getInt32(0))
+        ),
+        dispatch_mesh, real_return
     );
 
     builder.SetInsertPoint(dispatch_mesh);

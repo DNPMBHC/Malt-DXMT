@@ -351,18 +351,20 @@ float3 to_srgb(float3 linear) {
   else if (present_with_hdr_metadata)
     output_rgb = output_rgb * 80; // to nits
   if (present_with_hdr_metadata) {
-    // tone mapping: BT.2408 EETF + maxRGB
+    // FineWine: tone mapping (BT.2408 EETF on maxRGB) from the content's peak to what the
+    // screen can show right now (its current EDR headroom x 100 nits), and only when the
+    // content goes higher than that. Blacks stay black (no 1-nit floor), and the colour is
+    // scaled as a whole so wide-gamut scRGB values (negative components) are kept.
     float max_content_luminance = meta.max_content_luminance;
-    float min_content_luminance = 1; // in case of division by 0
     float max_display_luminance = meta.max_display_luminance;
-    float min_display_luminance = 0;
-    float3 clamped = clamp(output_rgb, float3(min_content_luminance), float3(max_content_luminance));
-    float3 clamped_pq = linear_to_pq(clamped);
-    float maxRGB = max3(clamped_pq.x, clamped_pq.y, clamped_pq.z);
-    float maxRGB2 = EETF(
-      maxRGB, max_content_luminance, min_content_luminance, max_display_luminance, min_display_luminance
-    );
-    output_rgb = pq_to_linear(maxRGB2) / pq_to_linear(maxRGB) * clamped;
+    if (max_content_luminance > max_display_luminance) {
+      float3 clamped = clamp(output_rgb, float3(0), float3(max_content_luminance));
+      float maxRGB = linear_to_pq(max3(clamped.x, clamped.y, clamped.z));
+      float maxRGB2 = EETF(maxRGB, max_content_luminance, 0, max_display_luminance, 0);
+      float before = pq_to_linear(maxRGB);
+      float ratio = before > 1e-4 ? pq_to_linear(maxRGB2) / before : 1.0;
+      output_rgb = min(output_rgb, float3(max_content_luminance)) * ratio;
+    }
   }
   output_rgb *= edr_scale;
   if (present_hdr_pq)

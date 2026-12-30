@@ -121,29 +121,37 @@ Presenter::synchronizeLayerProperties() {
                                                    : nullptr;
   if (unlikely(!pso_valid.test_and_set())) {
     frame_presented_.wait(frame_requested_);
-    buildRenderPipelineState(final_colorspace == WMTColorSpaceHDR_PQ, is_hdr && hdr_metadata != nullptr, sample_count_ > 1, gamma_version_ != 0);
+    // FineWine: HDR is always tone-mapped to the screen's current headroom, with or without
+    // metadata from the game (without it, the peak the game was told the screen has is used).
+    buildRenderPipelineState(final_colorspace == WMTColorSpaceHDR_PQ, is_hdr, sample_count_ > 1, gamma_version_ != 0);
     layer_.setProps(layer_props_);
     layer_.setColorSpace(final_colorspace);
   }
 
   DXMTPresentMetadata metadata;
 
+  // FineWine: macOS shows PQ 100 nits (and 1.0 in an extended linear layer) at the screen's
+  // SDR white, and can go as high as its current EDR headroom; anything above that is clipped.
+  // Upstream scaled the whole picture by current/potential headroom instead (a quarter of the
+  // brightness at typical settings: paper white at 50 nits, a dim and washed-out picture).
+  // Now the picture keeps its levels and only highlights above the current headroom are
+  // tone-mapped, from the peak the game was told about (DXGI output MaxLuminance, potential
+  // headroom x 100 nits) or the peak its HDR10 metadata gives.
+  double headroom = std::max<double>(display_edr_value_.maximum_edr_color_component_value, 1.0);
+  double potential = std::max<double>(display_edr_value_.maximum_potential_edr_color_component_value, 1.0);
   metadata.edr_scale = 1.0;
-  metadata.max_content_luminance = 10000;
-  metadata.max_display_luminance = display_edr_value_.maximum_potential_edr_color_component_value * 100;
+  metadata.max_display_luminance = headroom * 100;
+  metadata.max_content_luminance = potential * 100;
 
-  if (is_hdr) {
-    metadata.edr_scale = display_edr_value_.maximum_edr_color_component_value /
-                display_edr_value_.maximum_potential_edr_color_component_value;
-
-    if (hdr_metadata) {
-      metadata.max_content_luminance = std::max<uint32_t>(
-          {(uint32_t)metadata.max_display_luminance, hdr_metadata->max_content_light_level,
-           hdr_metadata->max_mastering_luminance, hdr_metadata->max_frame_average_light_level}
-      );
-    }
+  if (is_hdr && hdr_metadata) {
+    uint32_t peak = std::max<uint32_t>(
+        {hdr_metadata->max_content_light_level, hdr_metadata->max_mastering_luminance}
+    );
+    if (peak)
+      metadata.max_content_luminance = std::min<uint32_t>(peak, 10000);
   }
 
+  // scRGB 1.0 is 80 nits on Windows; 1.0 in the layer is the 100-nit reference white.
   if (final_colorspace == WMTColorSpaceHDR_scRGB)
     metadata.edr_scale *= 0.8;
 

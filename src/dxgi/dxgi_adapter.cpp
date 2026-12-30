@@ -9,6 +9,13 @@
 #include "dxgi_object.hpp"
 #include "d3d10_1.h"
 #include "Metal.hpp"
+#include "util_d3dkmt.h"
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <utility>
+#include <vector>
 
 namespace dxmt {
 
@@ -20,6 +27,10 @@ const GUID kWineDXGIAdapterUUID = {0x17399d75,
 Com<IDXGIOutput> CreateOutput(IMTLDXGIAdapter *pAadapter, HMONITOR monitor, DxgiOptions &options);
 
 LUID GetAdapterLuid(WMT::Device device) {
+  // FineWine: Wine's own id for the adapter when it has one (see FineWineAdapterLuid)
+  LUID wine_luid;
+  if (FineWineAdapterLuid(&wine_luid))
+    return wine_luid;
     // NOTE: use big-endian registryID, be consistent with MVK
   return std::bit_cast<LUID>(__builtin_bswap64(device.registryID()));
 }
@@ -175,7 +186,9 @@ public:
     pDesc->SubSysId = 0;
     pDesc->Revision = 0;
     if (device_.hasUnifiedMemory())
-      pDesc->DedicatedVideoMemory = device_.recommendedMaxWorkingSetSize() / 2; // FIXME: use a more appropriate value
+      pDesc->DedicatedVideoMemory = UseStockUmaBudget()
+          ? device_.recommendedMaxWorkingSetSize() / 2
+          : ComputeUnifiedLocalBudget(device_.recommendedMaxWorkingSetSize());
     else
       pDesc->DedicatedVideoMemory = device_.recommendedMaxWorkingSetSize();
     pDesc->DedicatedSystemMemory = 0;
@@ -244,8 +257,18 @@ public:
         MemorySegmentGroup != DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)
       return E_INVALIDARG;
 
-    // we don't actually care about MemorySegmentGroup
-    pVideoMemoryInfo->Budget = device_.recommendedMaxWorkingSetSize();
+    uint64_t working_set = device_.recommendedMaxWorkingSetSize();
+    uint64_t budget = working_set;
+    if (device_.hasUnifiedMemory() && !UseStockUmaBudget()) {
+      uint64_t local_budget = ComputeUnifiedLocalBudget(working_set);
+      if (MemorySegmentGroup == DXGI_MEMORY_SEGMENT_GROUP_LOCAL)
+        budget = local_budget;
+      else
+        budget = (working_set > local_budget) ? (working_set - local_budget) : 0;
+      NotifyBudgetChangeIfNeeded(local_budget);
+    }
+
+    pVideoMemoryInfo->Budget = budget;
     pVideoMemoryInfo->CurrentUsage = device_.currentAllocatedSize();
     pVideoMemoryInfo->AvailableForReservation = 0;
     pVideoMemoryInfo->CurrentReservation =
@@ -269,25 +292,75 @@ public:
 
   HRESULT STDMETHODCALLTYPE RegisterVideoMemoryBudgetChangeNotificationEvent(
       HANDLE event, DWORD *cookie) override {
-    *cookie = 0;
+    if (!event || !cookie)
+      return E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(budget_mutex_);
+    DWORD id = ++next_budget_cookie_;
+    if (id == 0)
+      id = ++next_budget_cookie_;
+    budget_listeners_.emplace_back(id, event);
+    *cookie = id;
     SetEvent(event);
     return S_OK;
   }
 
   void STDMETHODCALLTYPE
   UnregisterVideoMemoryBudgetChangeNotification(DWORD cookie) override {
-    // no op
+    std::lock_guard<std::mutex> lock(budget_mutex_);
+    budget_listeners_.erase(
+        std::remove_if(budget_listeners_.begin(), budget_listeners_.end(),
+                       [cookie](const std::pair<DWORD, HANDLE> &p) {
+                         return p.first == cookie;
+                       }),
+        budget_listeners_.end());
   }
 
   WMT::Device STDMETHODCALLTYPE GetMTLDevice() final { return device_; }
   D3DKMT_HANDLE STDMETHODCALLTYPE GetLocalD3DKMT() final { return local_kmt_; }
 
 private:
+  static bool UseStockUmaBudget() {
+    static const bool stock = [] {
+      const char *mode = std::getenv("DXMT_UMA_BUDGET_MODE");
+      return mode && std::strcmp(mode, "stock") == 0;
+    }();
+    return stock;
+  }
+
+  static uint64_t ComputeUnifiedLocalBudget(uint64_t working_set) {
+    static const uint64_t custom_bytes = [] {
+      const char *env = std::getenv("DXMT_VRAM_BUDGET_MB");
+      if (!env || !env[0])
+        return uint64_t(0);
+      unsigned long long mb = std::strtoull(env, nullptr, 10);
+      if (mb < 256 || mb > 262144)
+        return uint64_t(0);
+      return uint64_t(mb) * 1024ull * 1024ull;
+    }();
+    uint64_t half = working_set / 2;
+    if (custom_bytes)
+      return std::min(custom_bytes, working_set);
+    return half;
+  }
+
+  void NotifyBudgetChangeIfNeeded(uint64_t local_budget) {
+    std::lock_guard<std::mutex> lock(budget_mutex_);
+    if (last_local_budget_ != 0 && last_local_budget_ != local_budget) {
+      for (const auto &entry : budget_listeners_)
+        SetEvent(entry.second);
+    }
+    last_local_budget_ = local_budget;
+  }
+
   WMT::Reference<WMT::Device> device_;
   D3DKMT_HANDLE local_kmt_ = 0;
   Com<IDXGIFactory> factory_;
   DxgiOptions options_;
   uint64_t mem_reserved_[2] = {0, 0};
+  std::mutex budget_mutex_;
+  std::vector<std::pair<DWORD, HANDLE>> budget_listeners_;
+  DWORD next_budget_cookie_ = 0;
+  uint64_t last_local_budget_ = 0;
 };
 
 Com<IMTLDXGIAdapter> CreateAdapter(WMT::Device Device,

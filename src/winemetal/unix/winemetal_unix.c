@@ -9,9 +9,421 @@
 #include "objc/objc-runtime.h"
 #include <bootstrap.h>
 #include <mach/mach_port.h>
+#include <dispatch/dispatch.h>
+#include <notify.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
+
+/* FineWine: per-prefix MTLBinaryArchive cache for DXMT (Direct3D 10/11).
+ *
+ * Mirrors KosmicKrisp patch 0036: when FW_DXMT_PIPELINE_ARCHIVE_DIR is set (unset, empty,
+ * or "0" leaves DXMT unchanged), winemetal loads prior .mtlarchive chunks from the folder,
+ * checks them first with MTLPipelineOptionFailOnBinaryArchiveMiss, and records only newly
+ * compiled pipelines into a writable chunk archive. Serialization is idle-gated (never runs
+ * concurrently with pipeline builds) to avoid Metal's concurrent-archive SIGSEGV, writes
+ * atomically via .tmp + rename, deletes corrupt/incompatible chunks, and enforces a byte budget. */
+static struct {
+  bool initialized;
+  bool on;
+  bool log_enabled;
+  id<MTLDevice> device;
+  NSMutableArray<id<MTLBinaryArchive>> *lookup_archives;
+  id<MTLBinaryArchive> writer;
+  NSString *dir;
+  NSString *session;
+  uint32_t chunk;
+  _Atomic uint32_t pending;
+  _Atomic uint32_t hits;
+  _Atomic uint32_t misses;
+  uint64_t idle_ns;
+  uint64_t flush_ns;
+  uint64_t last_write_ns;
+  uint64_t max_bytes;
+  dispatch_source_t timer;
+} fw_dxmt_archive;
+
+static pthread_mutex_t fw_dxmt_init_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t fw_dxmt_writer_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t fw_dxmt_gate_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t fw_dxmt_gate_cond = PTHREAD_COND_INITIALIZER;
+static unsigned fw_dxmt_building;
+static bool fw_dxmt_writing;
+static uint64_t fw_dxmt_last_build_ns;
+
+static uint64_t
+fw_dxmt_now_ns(void) {
+  return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+static uint64_t
+fw_dxmt_env_u64(const char *name, uint64_t fallback) {
+  const char *v = getenv(name);
+  if (!v || !v[0])
+    return fallback;
+  char *end = NULL;
+  unsigned long long parsed = strtoull(v, &end, 10);
+  if (end == v || (end && *end != '\0'))
+    return fallback;
+  return (uint64_t)parsed;
+}
+
+/* The app passes MiB; only an explicit zero disables the budget. */
+static uint64_t
+fw_dxmt_archive_max_bytes(void) {
+  const uint64_t fallback = UINT64_C(32768) << 20;
+  const char *s = getenv("FW_DXMT_PIPELINE_ARCHIVE_MAX_MB");
+  if (!s || !*s)
+    return fallback;
+  uint64_t mib = 0;
+  for (; *s; ++s) {
+    unsigned digit = *s - '0';
+    if (digit > 9 || mib > ((UINT64_MAX >> 20) - digit) / 10)
+      return fallback;
+    mib = mib * 10 + digit;
+  }
+  return mib << 20;
+}
+
+static void
+fw_dxmt_gate_build_begin(void) {
+  pthread_mutex_lock(&fw_dxmt_gate_lock);
+  while (fw_dxmt_writing)
+    pthread_cond_wait(&fw_dxmt_gate_cond, &fw_dxmt_gate_lock);
+  fw_dxmt_building++;
+  fw_dxmt_last_build_ns = fw_dxmt_now_ns();
+  pthread_mutex_unlock(&fw_dxmt_gate_lock);
+}
+
+static void
+fw_dxmt_gate_build_end(void) {
+  pthread_mutex_lock(&fw_dxmt_gate_lock);
+  fw_dxmt_last_build_ns = fw_dxmt_now_ns();
+  if (fw_dxmt_building > 0)
+    fw_dxmt_building--;
+  if (fw_dxmt_building == 0)
+    pthread_cond_broadcast(&fw_dxmt_gate_cond);
+  pthread_mutex_unlock(&fw_dxmt_gate_lock);
+}
+
+static bool
+fw_dxmt_gate_begin_write(uint64_t idle_ns, uint64_t wait_ns) {
+  uint64_t deadline = fw_dxmt_now_ns() + wait_ns;
+  pthread_mutex_lock(&fw_dxmt_gate_lock);
+  for (;;) {
+    uint64_t now = fw_dxmt_now_ns();
+    if (!fw_dxmt_writing && fw_dxmt_building == 0 && (idle_ns == 0 || now - fw_dxmt_last_build_ns >= idle_ns))
+      break;
+    if (now >= deadline) {
+      pthread_mutex_unlock(&fw_dxmt_gate_lock);
+      return false;
+    }
+    uint64_t until = deadline - now;
+    if (until > 100000000ull)
+      until = 100000000ull;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t t = (uint64_t)ts.tv_nsec + until;
+    ts.tv_sec += t / 1000000000ull;
+    ts.tv_nsec = t % 1000000000ull;
+    pthread_cond_timedwait(&fw_dxmt_gate_cond, &fw_dxmt_gate_lock, &ts);
+  }
+  fw_dxmt_writing = true;
+  pthread_mutex_unlock(&fw_dxmt_gate_lock);
+  return true;
+}
+
+static void
+fw_dxmt_gate_end_write(void) {
+  pthread_mutex_lock(&fw_dxmt_gate_lock);
+  fw_dxmt_writing = false;
+  pthread_cond_broadcast(&fw_dxmt_gate_cond);
+  pthread_mutex_unlock(&fw_dxmt_gate_lock);
+}
+
+static void
+fw_dxmt_archive_prune(bool startup) {
+  if (!startup && !fw_dxmt_archive.max_bytes)
+    return;
+  @autoreleasepool {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:fw_dxmt_archive.dir error:nil];
+    if (!names)
+      return;
+    NSMutableArray<NSDictionary *> *chunks = [NSMutableArray array];
+    uint64_t total_bytes = 0;
+    for (NSString *name in names) {
+      NSString *full = [fw_dxmt_archive.dir stringByAppendingPathComponent:name];
+      if (startup && [name hasSuffix:@".tmp"]) {
+        [fm removeItemAtPath:full error:nil];
+        continue;
+      }
+      if (!fw_dxmt_archive.max_bytes || ![name hasSuffix:@".mtlarchive"])
+        continue;
+      NSDictionary *attrs = [fm attributesOfItemAtPath:full error:NULL];
+      if (![attrs[NSFileType] isEqualToString:NSFileTypeRegular])
+        continue;
+      NSDate *mtime = attrs[NSFileModificationDate] ?: [NSDate distantPast];
+      uint64_t fsize = [attrs[NSFileSize] unsignedLongLongValue];
+      total_bytes += fsize;
+      [chunks addObject:@{@"path": full, @"mtime": mtime, @"size": @(fsize)}];
+    }
+    if (total_bytes <= fw_dxmt_archive.max_bytes)
+      return;
+    [chunks sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+      return [a[@"mtime"] compare:b[@"mtime"]];
+    }];
+    for (NSDictionary *entry in chunks) {
+      if (total_bytes <= fw_dxmt_archive.max_bytes)
+        break;
+      if ([fm removeItemAtPath:entry[@"path"] error:NULL])
+        total_bytes -= [entry[@"size"] unsignedLongLongValue];
+    }
+  }
+}
+
+static void
+fw_dxmt_archive_flush(uint64_t idle_ns, uint64_t wait_ns) {
+  if (!fw_dxmt_archive.on || atomic_load(&fw_dxmt_archive.pending) == 0)
+    return;
+  if (!fw_dxmt_gate_begin_write(idle_ns, wait_ns))
+    return;
+
+  @autoreleasepool {
+    uint32_t count = atomic_load(&fw_dxmt_archive.pending);
+    if (count > 0 && fw_dxmt_archive.writer) {
+      uint32_t idx = ++fw_dxmt_archive.chunk;
+      NSString *finalName = [NSString stringWithFormat:@"%@-%u.mtlarchive", fw_dxmt_archive.session, idx];
+      NSString *finalPath = [fw_dxmt_archive.dir stringByAppendingPathComponent:finalName];
+      NSString *tmpPath = [finalPath stringByAppendingString:@".tmp"];
+      NSURL *tmpURL = [NSURL fileURLWithPath:tmpPath];
+      NSError *err = nil;
+      if ([fw_dxmt_archive.writer serializeToURL:tmpURL error:&err] && !err) {
+        if (rename([tmpPath fileSystemRepresentation], [finalPath fileSystemRepresentation]) == 0) {
+          if (fw_dxmt_archive.log_enabled) {
+            fprintf(stderr, "dxmt-archive: wrote %s (%u pipelines, hits=%u, misses=%u)\n",
+                    [finalName UTF8String], count,
+                    atomic_load(&fw_dxmt_archive.hits), atomic_load(&fw_dxmt_archive.misses));
+          }
+          /* Load the newly written chunk so later in-process rebuilds can hit it too. */
+          MTLBinaryArchiveDescriptor *reloadDesc = [[MTLBinaryArchiveDescriptor alloc] init];
+          reloadDesc.url = [NSURL fileURLWithPath:finalPath];
+          NSError *reloadErr = nil;
+          id<MTLBinaryArchive> loaded = [fw_dxmt_archive.device newBinaryArchiveWithDescriptor:reloadDesc error:&reloadErr];
+          [reloadDesc release];
+          if (loaded) {
+            [fw_dxmt_archive.lookup_archives insertObject:loaded atIndex:0];
+            [loaded release];
+          }
+          /* Swap in a fresh empty writable archive for future misses. */
+          MTLBinaryArchiveDescriptor *freshDesc = [[MTLBinaryArchiveDescriptor alloc] init];
+          id<MTLBinaryArchive> fresh = [fw_dxmt_archive.device newBinaryArchiveWithDescriptor:freshDesc error:nil];
+          [freshDesc release];
+          if (fresh) {
+            [fw_dxmt_archive.writer release];
+            fw_dxmt_archive.writer = fresh;
+          }
+          atomic_store(&fw_dxmt_archive.pending, 0);
+          fw_dxmt_archive.last_write_ns = fw_dxmt_now_ns();
+          fw_dxmt_archive_prune(false);
+        } else {
+          unlink([tmpPath fileSystemRepresentation]);
+        }
+      } else {
+        unlink([tmpPath fileSystemRepresentation]);
+        if (fw_dxmt_archive.log_enabled) {
+          fprintf(stderr, "dxmt-archive: serialize failed: %s\n",
+                  err ? [[err localizedDescription] UTF8String] : "unknown");
+        }
+      }
+    }
+  }
+  fw_dxmt_gate_end_write();
+}
+
+static void
+fw_dxmt_archive_atexit(void) {
+  if (!fw_dxmt_archive.on)
+    return;
+  if (fw_dxmt_archive.timer) {
+    dispatch_source_cancel(fw_dxmt_archive.timer);
+    fw_dxmt_archive.timer = NULL;
+  }
+  fw_dxmt_archive_flush(0, 3000000000ull);
+}
+
+static void
+fw_dxmt_archive_ensure_init(id<MTLDevice> device) {
+  if (__builtin_expect(fw_dxmt_archive.initialized, 1))
+    return;
+  pthread_mutex_lock(&fw_dxmt_init_lock);
+  if (fw_dxmt_archive.initialized) {
+    pthread_mutex_unlock(&fw_dxmt_init_lock);
+    return;
+  }
+
+  const char *env_dir = getenv("FW_DXMT_PIPELINE_ARCHIVE_DIR");
+  if (!env_dir || !env_dir[0] || (env_dir[0] == '0' && env_dir[1] == '\0') || !device) {
+    fw_dxmt_archive.on = false;
+    fw_dxmt_archive.initialized = true;
+    pthread_mutex_unlock(&fw_dxmt_init_lock);
+    return;
+  }
+
+  @autoreleasepool {
+    NSString *dir = [NSString stringWithUTF8String:env_dir];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSError *dirErr = nil;
+    if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&dirErr]) {
+      fw_dxmt_archive.on = false;
+      fw_dxmt_archive.initialized = true;
+      pthread_mutex_unlock(&fw_dxmt_init_lock);
+      return;
+    }
+
+    fw_dxmt_archive.dir = [dir retain];
+    fw_dxmt_archive.device = [device retain];
+    fw_dxmt_archive.log_enabled = fw_dxmt_env_u64("FW_DXMT_PIPELINE_ARCHIVE_LOG", 0) != 0;
+    fw_dxmt_archive.idle_ns = fw_dxmt_env_u64("FW_DXMT_PIPELINE_ARCHIVE_IDLE_S", 5) * 1000000000ull;
+    fw_dxmt_archive.flush_ns = fw_dxmt_env_u64("FW_DXMT_PIPELINE_ARCHIVE_FLUSH_S", 60) * 1000000000ull;
+    fw_dxmt_archive.max_bytes = fw_dxmt_archive_max_bytes();
+    if (fw_dxmt_archive.log_enabled)
+      fprintf(stderr, "dxmt-archive: byte budget %llu (0 unlimited)\n", (unsigned long long)fw_dxmt_archive.max_bytes);
+    fw_dxmt_archive.session = [[NSString stringWithFormat:@"%ld-%d", (long)time(NULL), (int)getpid()] retain];
+    fw_dxmt_archive.lookup_archives = [[NSMutableArray alloc] init];
+    fw_dxmt_archive.last_write_ns = fw_dxmt_now_ns();
+
+    /* Clean stale .tmp files and enforce limits before loading existing chunks. */
+    fw_dxmt_archive_prune(true);
+
+    NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:dir error:nil];
+    NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+    for (NSString *name in names) {
+      if (![name hasSuffix:@".mtlarchive"])
+        continue;
+      NSString *full = [dir stringByAppendingPathComponent:name];
+      NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
+      NSDate *mtime = attrs[NSFileModificationDate] ?: [NSDate distantPast];
+      [entries addObject:@{@"path": full, @"mtime": mtime}];
+    }
+    /* Load newest chunks first so lookup finds recent pipelines first. */
+    [entries sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+      return [b[@"mtime"] compare:a[@"mtime"]];
+    }];
+    for (NSDictionary *entry in entries) {
+      NSString *path = entry[@"path"];
+      MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
+      desc.url = [NSURL fileURLWithPath:path];
+      NSError *loadErr = nil;
+      id<MTLBinaryArchive> arch = [device newBinaryArchiveWithDescriptor:desc error:&loadErr];
+      [desc release];
+      if (arch && !loadErr) {
+        [fw_dxmt_archive.lookup_archives addObject:arch];
+        [arch release];
+      } else {
+        /* Corrupt or incompatible chunk (different macOS/GPU): delete it. */
+        [fm removeItemAtPath:path error:nil];
+        if (fw_dxmt_archive.log_enabled) {
+          fprintf(stderr, "dxmt-archive: removed incompatible chunk %s\n", [path UTF8String]);
+        }
+      }
+    }
+
+    MTLBinaryArchiveDescriptor *writerDesc = [[MTLBinaryArchiveDescriptor alloc] init];
+    fw_dxmt_archive.writer = [device newBinaryArchiveWithDescriptor:writerDesc error:nil];
+    [writerDesc release];
+
+    if (fw_dxmt_archive.writer) {
+      fw_dxmt_archive.on = true;
+      dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0);
+      dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+      if (timer) {
+        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
+                                  5 * NSEC_PER_SEC, 1 * NSEC_PER_SEC);
+        dispatch_source_set_event_handler(timer, ^{
+          if (atomic_load(&fw_dxmt_archive.pending) == 0)
+            return;
+          uint64_t now = fw_dxmt_now_ns();
+          if (now - fw_dxmt_archive.last_write_ns >= fw_dxmt_archive.flush_ns) {
+            fw_dxmt_archive_flush(fw_dxmt_archive.idle_ns, 200000000ull);
+          }
+        });
+        dispatch_resume(timer);
+        fw_dxmt_archive.timer = timer;
+      }
+      atexit(fw_dxmt_archive_atexit);
+      if (fw_dxmt_archive.log_enabled) {
+        fprintf(stderr, "dxmt-archive: enabled at %s (%lu existing chunks)\n",
+                env_dir, (unsigned long)fw_dxmt_archive.lookup_archives.count);
+      }
+    } else {
+      fw_dxmt_archive.on = false;
+    }
+  }
+
+  fw_dxmt_archive.initialized = true;
+  pthread_mutex_unlock(&fw_dxmt_init_lock);
+}
+
+/* FineWine: whether a picture smaller than its window is to be upscaled by MetalFX. The
+ * switch can be thrown while the program runs: FINEWINE_METALFX_AUTO=0 starts with it off,
+ * and the state of the notification "finewine.metalfx.<process id>" overrides that (1 on,
+ * 2 off, 0 not said), which is what the Mac driver's View menu and the FineWine app set.
+ * MoltenVK reads the same switch for Vulkan swap chains. Looked up four times a second. */
+static int
+finewine_upscaling_wanted(void) {
+  static _Atomic int token = NOTIFY_TOKEN_INVALID, by_default = -1, last = 1;
+  static _Atomic uint64_t checked;
+  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), state = 0;
+  int t;
+
+  if (by_default < 0) {
+    const char *e = getenv("FINEWINE_METALFX_AUTO");
+    char name[64];
+    snprintf(name, sizeof(name), "finewine.metalfx.%d", getpid());
+    if (notify_register_check(name, &t) == NOTIFY_STATUS_OK)
+      token = t;
+    by_default = !(e && e[0] == '0');
+    last = by_default;
+  } else if (now - checked < 250000000ull) {
+    return last;
+  }
+  checked = now;
+  if (token != NOTIFY_TOKEN_INVALID && notify_get_state(token, &state) == NOTIFY_STATUS_OK && state)
+    last = state == 1;
+  else
+    last = by_default;
+  return last;
+}
 #include "../airconv_thunks.h"
+
+#include "finewine_window.h"
+#include "finewine_shader_activity.h"
+
+/* FineWine: the overlay while shaders compile (Wine runtime patch 0098). Every DXBC-to-AIR
+ * translation counts, on whatever thread it runs. A pipeline state counts only when it is made
+ * on one of the Direct3D 11 pipeline workers, which mark themselves with
+ * WMTSetShaderCompileThread: DXMT's own pipelines (clears, blits, presenter) are made on the
+ * application, encode and present threads and stay out of the count. */
+static __thread int fw_game_compile_thread;
+
+#define FW_COMPILE(expr)                                                                       \
+  do {                                                                                         \
+    struct finewine_shader_activity *fw_t = finewine_shader_compile_begin();                   \
+    expr;                                                                                      \
+    finewine_shader_compile_end(fw_t);                                                         \
+  } while (0)
+
+#define FW_GAME_COMPILE(expr)                                                                  \
+  do {                                                                                         \
+    struct finewine_shader_activity *fw_t =                                                    \
+        fw_game_compile_thread ? finewine_shader_compile_begin() : NULL;                       \
+    expr;                                                                                      \
+    finewine_shader_compile_end(fw_t);                                                         \
+  } while (0)
 
 typedef int NTSTATUS;
 #define STATUS_SUCCESS 0
@@ -52,17 +464,101 @@ _NSArray_count(void *obj) {
   return STATUS_SUCCESS;
 }
 
+// FineWine: a program that asks for the GPUs is about to render with Direct3D 10 or 11, which
+// makes it a game as far as macOS Game Mode is concerned. FineWine names a file in
+// FINEWINE_GAME_MARKER; creating it is how the runtime tells FineWine (the same is done for
+// Vulkan and Direct3D 12 in Wine's win32u).
+static void
+finewine_mark_as_game(void) {
+  static _Atomic int marked;
+  const char *marker = getenv("FINEWINE_GAME_MARKER");
+  if (!marker || !*marker || atomic_exchange(&marked, 1))
+    return;
+  int fd = open(marker, O_WRONLY | O_CREAT, 0644);
+  if (fd >= 0)
+    close(fd);
+}
+
 static NTSTATUS
 _MTLCopyAllDevices(void *obj) {
+  finewine_mark_as_game();
   struct unixcall_generic_obj_ret *params = obj;
-  params->ret = (obj_handle_t)MTLCopyAllDevices();
+  NSArray<id<MTLDevice>> *devices = MTLCopyAllDevices();
+  const char *max_comp = getenv("FW_DXMT_MAX_CONCURRENT_COMPILATION");
+  if (max_comp && max_comp[0] == '1' && max_comp[1] == '\0') {
+    if (@available(macOS 13.3, *)) {
+      bool log_comp = fw_dxmt_env_u64("FW_DXMT_PIPELINE_ARCHIVE_LOG", 0) != 0;
+      for (id<MTLDevice> dev in devices) {
+        dev.shouldMaximizeConcurrentCompilation = YES;
+        if (log_comp) {
+          fprintf(stderr, "dxmt-compile: maximized concurrent compilation on %s (max tasks=%lu)\n",
+                  [[dev name] UTF8String], (unsigned long)dev.maximumConcurrentCompilationTaskCount);
+        }
+      }
+    }
+  }
+  params->ret = (obj_handle_t)devices;
   return STATUS_SUCCESS;
+}
+
+/* FineWine: track macOS unified-memory pressure (NORMAL=0, WARN=1, CRITICAL=2) via
+ * DISPATCH_SOURCE_TYPE_MEMORYPRESSURE so DXGI QueryVideoMemoryInfo can lower Budget before
+ * macOS thrashes the VM compressor on 16 GB Macs. DXMT_UMA_BUDGET_MODE=stock disables scaling;
+ * DXMT_TEST_MEMORY_PRESSURE=1|2 overrides for automated tests. */
+static _Atomic uint32_t finewine_mem_pressure_level = 0;
+
+static uint32_t
+finewine_get_memory_pressure_level(void) {
+  static dispatch_once_t once;
+  static int stock_mode = 0;
+  static int test_override = -1;
+  dispatch_once(&once, ^{
+    const char *mode = getenv("DXMT_UMA_BUDGET_MODE");
+    if (mode && strcmp(mode, "stock") == 0)
+      stock_mode = 1;
+    const char *test = getenv("DXMT_TEST_MEMORY_PRESSURE");
+    if (test && (test[0] == '0' || test[0] == '1' || test[0] == '2') && !test[1])
+      test_override = test[0] - '0';
+    if (!stock_mode && test_override < 0) {
+      dispatch_source_t src = dispatch_source_create(
+          DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+          DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN |
+              DISPATCH_MEMORYPRESSURE_CRITICAL,
+          dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+      if (src) {
+        dispatch_source_set_event_handler(src, ^{
+          unsigned long flags = dispatch_source_get_data(src);
+          uint32_t level = 0;
+          if (flags & DISPATCH_MEMORYPRESSURE_CRITICAL)
+            level = 2;
+          else if (flags & DISPATCH_MEMORYPRESSURE_WARN)
+            level = 1;
+          atomic_store_explicit(&finewine_mem_pressure_level, level, memory_order_relaxed);
+        });
+        dispatch_resume(src);
+      }
+    }
+  });
+  if (stock_mode)
+    return 0;
+  if (test_override >= 0)
+    return (uint32_t)test_override;
+  return atomic_load_explicit(&finewine_mem_pressure_level, memory_order_relaxed);
 }
 
 static NTSTATUS
 _MTLDevice_recommendedMaxWorkingSetSize(void *obj) {
   struct unixcall_generic_obj_uint64_ret *params = obj;
-  params->ret = [(id<MTLDevice>)params->handle recommendedMaxWorkingSetSize];
+  id<MTLDevice> dev = (id<MTLDevice>)params->handle;
+  uint64_t ws = [dev recommendedMaxWorkingSetSize];
+  if ([dev hasUnifiedMemory]) {
+    uint32_t level = finewine_get_memory_pressure_level();
+    if (level == 1)
+      ws = (ws * 3) / 4;       /* WARN: 75% of working set */
+    else if (level >= 2)
+      ws = (ws * 11) / 20;     /* CRITICAL: 55% of working set */
+  }
+  params->ret = ws;
   return STATUS_SUCCESS;
 }
 
@@ -83,7 +579,7 @@ _MTLDevice_name(void *obj) {
 static NTSTATUS
 _NSString_getCString(void *obj) {
   struct unixcall_nsstring_getcstring *params = obj;
-  params->ret = (uint32_t)[(NSString *)params->str getCString:(char *)params->buffer_ptr
+  params->ret = (uint32_t)[(NSString *)params->str getCString:(char *)wmt_host_ptr((void *)params->buffer_ptr)
                                                     maxLength:params->max_length
                                                      encoding:params->encoding];
   return STATUS_SUCCESS;
@@ -156,16 +652,16 @@ static NTSTATUS
 _MTLDevice_newBuffer(void *obj) {
   struct unixcall_mtldevice_newbuffer *params = obj;
   id<MTLDevice> device = (id<MTLDevice>)params->device;
-  struct WMTBufferInfo *info = params->info.ptr;
+  struct WMTBufferInfo *info = WMT_HOSTPTR(params->info.ptr);
   id<MTLBuffer> buffer;
-  if (info->memory.ptr) {
-    buffer = [device newBufferWithBytesNoCopy:info->memory.ptr
+  if (WMT_HOSTPTR(info->memory.ptr)) {
+    buffer = [device newBufferWithBytesNoCopy:WMT_HOSTPTR(info->memory.ptr)
                                        length:info->length
                                       options:(enum MTLResourceOptions)info->options
                                   deallocator:NULL];
   } else {
     buffer = [device newBufferWithLength:info->length options:(enum MTLResourceOptions)info->options];
-    info->memory.ptr = [buffer storageMode] == MTLStorageModePrivate ? NULL : [buffer contents];
+    info->memory.ptr = [buffer storageMode] == MTLStorageModePrivate ? NULL : wmt_guest_ptr([buffer contents]);
   }
   params->ret = (obj_handle_t)buffer;
   info->gpu_address = [buffer gpuAddress];
@@ -176,7 +672,7 @@ static NTSTATUS
 _MTLDevice_newSamplerState(void *obj) {
   struct unixcall_mtldevice_newsamplerstate *params = obj;
   id<MTLDevice> device = (id<MTLDevice>)params->device;
-  struct WMTSamplerInfo *info = params->info.ptr;
+  struct WMTSamplerInfo *info = WMT_HOSTPTR(params->info.ptr);
 
   MTLSamplerDescriptor *sampler_desc = [[MTLSamplerDescriptor alloc] init];
   sampler_desc.borderColor = (MTLSamplerBorderColor)info->border_color;
@@ -205,7 +701,7 @@ static NTSTATUS
 _MTLDevice_newDepthStencilState(void *obj) {
   struct unixcall_mtldevice_newdepthstencilstate *params = obj;
   id<MTLDevice> device = (id<MTLDevice>)params->device;
-  const struct WMTDepthStencilInfo *info = params->info.ptr;
+  const struct WMTDepthStencilInfo *info = WMT_HOSTPTR(params->info.ptr);
 
   MTLDepthStencilDescriptor *desc = [[MTLDepthStencilDescriptor alloc] init];
   desc.depthCompareFunction = (MTLCompareFunction)info->depth_compare_function;
@@ -271,7 +767,7 @@ static NTSTATUS
 _MTLDevice_newTexture(void *obj) {
   struct unixcall_mtldevice_newtexture *params = obj;
   id<MTLDevice> device = (id<MTLDevice>)params->device;
-  struct WMTTextureInfo *info = params->info.ptr;
+  struct WMTTextureInfo *info = WMT_HOSTPTR(params->info.ptr);
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
   fill_texture_descriptor(desc, info);
 
@@ -288,7 +784,7 @@ static NTSTATUS
 _MTLBuffer_newTexture(void *obj) {
   struct unixcall_mtlbuffer_newtexture *params = obj;
   id<MTLBuffer> buffer = (id<MTLBuffer>)params->buffer;
-  struct WMTTextureInfo *info = params->info.ptr;
+  struct WMTTextureInfo *info = WMT_HOSTPTR(params->info.ptr);
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
   fill_texture_descriptor(desc, info);
 
@@ -348,7 +844,7 @@ static NTSTATUS
 _MTLLibrary_newFunction(void *obj) {
   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
   id<MTLLibrary> library = (id<MTLLibrary>)params->handle;
-  NSString *name = [[NSString alloc] initWithCString:(char *)params->arg encoding:NSUTF8StringEncoding];
+  NSString *name = [[NSString alloc] initWithCString:(char *)wmt_host_ptr((void *)params->arg) encoding:NSUTF8StringEncoding];
   params->ret = (obj_handle_t)[library newFunctionWithName:name];
   [name release];
   return STATUS_SUCCESS;
@@ -372,7 +868,7 @@ static NTSTATUS
 _MTLDevice_newComputePipelineState(void *obj) {
   struct unixcall_mtldevice_newcomputepso *params = obj;
   id<MTLDevice> device = (id<MTLDevice>)params->device;
-  const struct WMTComputePipelineInfo *info = params->info.ptr;
+  const struct WMTComputePipelineInfo *info = WMT_HOSTPTR(params->info.ptr);
   MTLComputePipelineDescriptor *descriptor = [[MTLComputePipelineDescriptor alloc] init];
   NSError *err = NULL;
   descriptor.computeFunction = (id<MTLFunction>)info->compute_function;
@@ -382,17 +878,64 @@ _MTLDevice_newComputePipelineState(void *obj) {
     if (info->immutable_buffers & (1 << i))
       descriptor.buffers[i].mutability = MTLMutabilityImmutable;
   }
-  if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
-    descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+  bool use_fw_archive = false;
+  if (info->num_binary_archives_for_lookup && WMT_HOSTPTR(info->binary_archives_for_lookup.ptr)) {
+    descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)WMT_HOSTPTR(info->binary_archives_for_lookup.ptr)
                                                     count:info->num_binary_archives_for_lookup];
+  } else if (!info->fail_on_binary_archive_miss && !info->binary_archive_for_serialization) {
+    fw_dxmt_archive_ensure_init(device);
+    use_fw_archive = fw_dxmt_archive.on;
+  }
   MTLPipelineOption options =
       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
-  params->ret_pso =
-      (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
-  params->ret_error = (obj_handle_t)[err retain];
-  if (!err && info->binary_archive_for_serialization) {
-    [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
-                                                                                                      error:&err];
+  if (use_fw_archive) {
+    struct finewine_shader_activity *fw_p =
+        fw_game_compile_thread ? finewine_shader_pipeline_begin() : NULL;
+    fw_dxmt_gate_build_begin();
+    id<MTLComputePipelineState> pso = nil;
+    bool hit = false;
+    if (fw_dxmt_archive.lookup_archives.count > 0) {
+      descriptor.binaryArchives = fw_dxmt_archive.lookup_archives;
+      NSError *missErr = nil;
+      pso = [device newComputePipelineStateWithDescriptor:descriptor
+                                                  options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                               reflection:nil
+                                                    error:&missErr];
+      if (pso) {
+        hit = true;
+        atomic_fetch_add(&fw_dxmt_archive.hits, 1);
+      }
+      descriptor.binaryArchives = nil;
+    }
+    if (!pso) {
+      FW_GAME_COMPILE(pso = [device newComputePipelineStateWithDescriptor:descriptor
+                                                                  options:MTLPipelineOptionNone
+                                                               reflection:nil
+                                                                    error:&err]);
+      if (pso && !err && fw_dxmt_archive.writer) {
+        pthread_mutex_lock(&fw_dxmt_writer_lock);
+        NSError *addErr = nil;
+        if ([fw_dxmt_archive.writer addComputePipelineFunctionsWithDescriptor:descriptor error:&addErr] && !addErr) {
+          atomic_fetch_add(&fw_dxmt_archive.pending, 1);
+        }
+        pthread_mutex_unlock(&fw_dxmt_writer_lock);
+        atomic_fetch_add(&fw_dxmt_archive.misses, 1);
+      }
+    }
+    fw_dxmt_gate_build_end();
+    finewine_shader_pipeline_end(fw_p, hit ? 1 : 0);
+    params->ret_pso = (obj_handle_t)pso;
+    params->ret_error = (obj_handle_t)[err retain];
+  } else {
+    FW_GAME_COMPILE(params->ret_pso = (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor
+                                                                                         options:options
+                                                                                      reflection:nil
+                                                                                           error:&err]);
+    params->ret_error = (obj_handle_t)[err retain];
+    if (!err && info->binary_archive_for_serialization) {
+      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
+                                                                                                        error:&err];
+    }
   }
   [descriptor release];
   return STATUS_SUCCESS;
@@ -416,7 +959,7 @@ _MTLCommandBuffer_computeCommandEncoder(void *obj) {
 static NTSTATUS
 _MTLCommandBuffer_renderCommandEncoder(void *obj) {
   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
-  struct WMTRenderPassInfo *info = (struct WMTRenderPassInfo *)params->arg;
+  struct WMTRenderPassInfo *info = (struct WMTRenderPassInfo *)wmt_host_ptr((void *)params->arg);
   MTLRenderPassDescriptor *descriptor = [[MTLRenderPassDescriptor alloc] init];
   for (unsigned i = 0; i < 8; i++) {
     descriptor.colorAttachments[i].clearColor = MTLClearColorMake(
@@ -521,7 +1064,7 @@ MTLMeshRenderPipelineDescriptor ()
 static NTSTATUS
 _MTLDevice_newRenderPipelineState(void *obj) {
   struct unixcall_mtldevice_newrenderpso *params = obj;
-  const struct WMTRenderPipelineInfo *info = params->info.ptr;
+  const struct WMTRenderPipelineInfo *info = WMT_HOSTPTR(params->info.ptr);
   MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
 
   for (unsigned i = 0; i < 8; i++) {
@@ -564,20 +1107,67 @@ _MTLDevice_newRenderPipelineState(void *obj) {
   descriptor.fragmentFunction = (id<MTLFunction>)info->fragment_function;
   descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
 
-  if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
-    descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+  id<MTLDevice> device = (id<MTLDevice>)params->device;
+  bool use_fw_archive = false;
+  if (info->num_binary_archives_for_lookup && WMT_HOSTPTR(info->binary_archives_for_lookup.ptr)) {
+    descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)WMT_HOSTPTR(info->binary_archives_for_lookup.ptr)
                                                     count:info->num_binary_archives_for_lookup];
+  } else if (!info->fail_on_binary_archive_miss && !info->binary_archive_for_serialization) {
+    fw_dxmt_archive_ensure_init(device);
+    use_fw_archive = fw_dxmt_archive.on;
+  }
   NSError *err = NULL;
   MTLPipelineOption options =
       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
-  params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithDescriptor:descriptor
-                                                                                              options:options
-                                                                                           reflection:nil
-                                                                                                error:&err];
-  params->ret_error = (obj_handle_t)[err retain];
-  if (!err && info->binary_archive_for_serialization) {
-    [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
-                                                                                                     error:&err];
+  if (use_fw_archive) {
+    struct finewine_shader_activity *fw_p =
+        fw_game_compile_thread ? finewine_shader_pipeline_begin() : NULL;
+    fw_dxmt_gate_build_begin();
+    id<MTLRenderPipelineState> pso = nil;
+    bool hit = false;
+    if (fw_dxmt_archive.lookup_archives.count > 0) {
+      descriptor.binaryArchives = fw_dxmt_archive.lookup_archives;
+      NSError *missErr = nil;
+      pso = [device newRenderPipelineStateWithDescriptor:descriptor
+                                                 options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                              reflection:nil
+                                                   error:&missErr];
+      if (pso) {
+        hit = true;
+        atomic_fetch_add(&fw_dxmt_archive.hits, 1);
+      }
+      descriptor.binaryArchives = nil;
+    }
+    if (!pso) {
+      FW_GAME_COMPILE(pso = [device newRenderPipelineStateWithDescriptor:descriptor
+                                                                 options:MTLPipelineOptionNone
+                                                              reflection:nil
+                                                                   error:&err]);
+      if (pso && !err && fw_dxmt_archive.writer) {
+        pthread_mutex_lock(&fw_dxmt_writer_lock);
+        NSError *addErr = nil;
+        if ([fw_dxmt_archive.writer addRenderPipelineFunctionsWithDescriptor:descriptor error:&addErr] && !addErr) {
+          atomic_fetch_add(&fw_dxmt_archive.pending, 1);
+        }
+        pthread_mutex_unlock(&fw_dxmt_writer_lock);
+        atomic_fetch_add(&fw_dxmt_archive.misses, 1);
+      }
+    }
+    fw_dxmt_gate_build_end();
+    finewine_shader_pipeline_end(fw_p, hit ? 1 : 0);
+    params->ret_pso = (obj_handle_t)pso;
+    params->ret_error = (obj_handle_t)[err retain];
+  } else {
+    FW_GAME_COMPILE(params->ret_pso = (obj_handle_t)[device
+                                                         newRenderPipelineStateWithDescriptor:descriptor
+                                                                                      options:options
+                                                                                   reflection:nil
+                                                                                        error:&err]);
+    params->ret_error = (obj_handle_t)[err retain];
+    if (!err && info->binary_archive_for_serialization) {
+      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
+                                                                                                       error:&err];
+    }
   }
   [descriptor release];
   return STATUS_SUCCESS;
@@ -586,7 +1176,7 @@ _MTLDevice_newRenderPipelineState(void *obj) {
 static NTSTATUS
 _MTLDevice_newMeshRenderPipelineState(void *obj) {
   struct unixcall_mtldevice_newmeshrenderpso *params = obj;
-  const struct WMTMeshRenderPipelineInfo *info = params->info.ptr;
+  const struct WMTMeshRenderPipelineInfo *info = WMT_HOSTPTR(params->info.ptr);
   MTLMeshRenderPipelineDescriptor *descriptor = [[MTLMeshRenderPipelineDescriptor alloc] init];
 
   for (unsigned i = 0; i < 8; i++) {
@@ -631,30 +1221,81 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
   descriptor.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->object_tgsize_is_multiple_of_sgwidth;
   descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
 
+  id<MTLDevice> device = (id<MTLDevice>)params->device;
   MTLPipelineOption options = MTLPipelineOptionNone;
+  bool use_fw_archive = false;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
   if (@available(macOS 15, *)) {
-    if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
-      descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+    if (info->num_binary_archives_for_lookup && WMT_HOSTPTR(info->binary_archives_for_lookup.ptr)) {
+      descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)WMT_HOSTPTR(info->binary_archives_for_lookup.ptr)
                                                       count:info->num_binary_archives_for_lookup];
+    } else if (!info->fail_on_binary_archive_miss && !info->binary_archive_for_serialization) {
+      fw_dxmt_archive_ensure_init(device);
+      use_fw_archive = fw_dxmt_archive.on;
+    }
     options = info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
   }
 #endif
   NSError *err = NULL;
-  params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithMeshDescriptor:descriptor
-                                                                                                  options:options
-                                                                                               reflection:nil
-                                                                                                    error:&err];
-  params->ret_error = (obj_handle_t)[err retain];
+  if (use_fw_archive) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-  if (@available(macOS 15, *)) {
-    if (!err && info->binary_archive_for_serialization) {
-      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
-          addMeshRenderPipelineFunctionsWithDescriptor:descriptor
-                                                 error:&err];
+    if (@available(macOS 15, *)) {
+      struct finewine_shader_activity *fw_p =
+          fw_game_compile_thread ? finewine_shader_pipeline_begin() : NULL;
+      fw_dxmt_gate_build_begin();
+      id<MTLRenderPipelineState> pso = nil;
+      bool hit = false;
+      if (fw_dxmt_archive.lookup_archives.count > 0) {
+        descriptor.binaryArchives = fw_dxmt_archive.lookup_archives;
+        NSError *missErr = nil;
+        pso = [device newRenderPipelineStateWithMeshDescriptor:descriptor
+                                                       options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                    reflection:nil
+                                                         error:&missErr];
+        if (pso) {
+          hit = true;
+          atomic_fetch_add(&fw_dxmt_archive.hits, 1);
+        }
+        descriptor.binaryArchives = nil;
+      }
+      if (!pso) {
+        FW_GAME_COMPILE(pso = [device newRenderPipelineStateWithMeshDescriptor:descriptor
+                                                                       options:MTLPipelineOptionNone
+                                                                    reflection:nil
+                                                                         error:&err]);
+        if (pso && !err && fw_dxmt_archive.writer) {
+          pthread_mutex_lock(&fw_dxmt_writer_lock);
+          NSError *addErr = nil;
+          if ([fw_dxmt_archive.writer addMeshRenderPipelineFunctionsWithDescriptor:descriptor error:&addErr] && !addErr) {
+            atomic_fetch_add(&fw_dxmt_archive.pending, 1);
+          }
+          pthread_mutex_unlock(&fw_dxmt_writer_lock);
+          atomic_fetch_add(&fw_dxmt_archive.misses, 1);
+        }
+      }
+      fw_dxmt_gate_build_end();
+      finewine_shader_pipeline_end(fw_p, hit ? 1 : 0);
+      params->ret_pso = (obj_handle_t)pso;
+      params->ret_error = (obj_handle_t)[err retain];
     }
-  }
 #endif
+  } else {
+    FW_GAME_COMPILE(params->ret_pso = (obj_handle_t)[device
+                                                         newRenderPipelineStateWithMeshDescriptor:descriptor
+                                                                                          options:options
+                                                                                       reflection:nil
+                                                                                            error:&err]);
+    params->ret_error = (obj_handle_t)[err retain];
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (@available(macOS 15, *)) {
+      if (!err && info->binary_archive_for_serialization) {
+        [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
+            addMeshRenderPipelineFunctionsWithDescriptor:descriptor
+                                                   error:&err];
+      }
+    }
+#endif
+  }
   [descriptor release];
   return STATUS_SUCCESS;
 }
@@ -662,7 +1303,7 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
 static NTSTATUS
 _MTLBlitCommandEncoder_encodeCommands(void *obj) {
   struct unixcall_generic_obj_cmd_noret *params = obj;
-  const struct wmtcmd_base *next = params->cmd_head.ptr;
+  const struct wmtcmd_base *next = WMT_HOSTPTR(params->cmd_head.ptr);
   id<MTLBlitCommandEncoder> encoder = (id<MTLBlitCommandEncoder>)params->encoder;
   while (next) {
     switch ((enum WMTBlitCommandType)next->type) {
@@ -788,7 +1429,7 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
     }
     }
 
-    next = next->next.ptr;
+    next = WMT_HOSTPTR(next->next.ptr);
   }
   return STATUS_SUCCESS;
 }
@@ -796,7 +1437,7 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
 static NTSTATUS
 _MTLComputeCommandEncoder_encodeCommands(void *obj) {
   struct unixcall_generic_obj_cmd_noret *params = obj;
-  const struct wmtcmd_base *next = params->cmd_head.ptr;
+  const struct wmtcmd_base *next = WMT_HOSTPTR(params->cmd_head.ptr);
   id<MTLComputeCommandEncoder> encoder = (id<MTLComputeCommandEncoder>)params->encoder;
   MTLSize threadgroup_size = {0, 0, 0};
   while (next) {
@@ -848,7 +1489,7 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTComputeCommandSetBytes: {
       struct wmtcmd_compute_setbytes *body = (struct wmtcmd_compute_setbytes *)next;
-      [encoder setBytes:body->bytes.ptr length:body->length atIndex:body->index];
+      [encoder setBytes:WMT_HOSTPTR(body->bytes.ptr) length:body->length atIndex:body->index];
       break;
     }
     case WMTComputeCommandSetTexture: {
@@ -879,7 +1520,7 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
     }
     }
 
-    next = next->next.ptr;
+    next = WMT_HOSTPTR(next->next.ptr);
   }
   return STATUS_SUCCESS;
 }
@@ -887,7 +1528,7 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
 static NTSTATUS
 _MTLRenderCommandEncoder_encodeCommands(void *obj) {
   struct unixcall_generic_obj_cmd_noret *params = obj;
-  const struct wmtcmd_base *next = params->cmd_head.ptr;
+  const struct wmtcmd_base *next = WMT_HOSTPTR(params->cmd_head.ptr);
   id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)params->encoder;
   while (next) {
     switch ((enum WMTRenderCommandType)next->type) {
@@ -945,7 +1586,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandSetFragmentBytes: {
       struct wmtcmd_render_setbytes *body = (struct wmtcmd_render_setbytes *)next;
-      [encoder setFragmentBytes:body->bytes.ptr length:body->length atIndex:body->index];
+      [encoder setFragmentBytes:WMT_HOSTPTR(body->bytes.ptr) length:body->length atIndex:body->index];
       break;
     }
     case WMTRenderCommandSetFragmentTexture: {
@@ -964,12 +1605,12 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandSetViewports: {
       struct wmtcmd_render_setviewports *body = (struct wmtcmd_render_setviewports *)next;
-      [encoder setViewports:(const MTLViewport *)body->viewports.ptr count:body->viewport_count];
+      [encoder setViewports:(const MTLViewport *)WMT_HOSTPTR(body->viewports.ptr) count:body->viewport_count];
       break;
     }
     case WMTRenderCommandSetScissorRects: {
       struct wmtcmd_render_setscissorrects *body = (struct wmtcmd_render_setscissorrects *)next;
-      [encoder setScissorRects:(const MTLScissorRect *)body->scissor_rects.ptr count:body->rect_count];
+      [encoder setScissorRects:(const MTLScissorRect *)WMT_HOSTPTR(body->scissor_rects.ptr) count:body->rect_count];
       break;
     }
     case WMTRenderCommandSetPSO: {
@@ -1231,7 +1872,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     }
-    next = next->next.ptr;
+    next = WMT_HOSTPTR(next->next.ptr);
   }
   return STATUS_SUCCESS;
 }
@@ -1287,7 +1928,7 @@ _MTLTexture_replaceRegion(void *obj) {
                                                  )
                                      mipmapLevel:params->level
                                            slice:params->slice
-                                       withBytes:params->data.ptr
+                                       withBytes:WMT_HOSTPTR(params->data.ptr)
                                      bytesPerRow:params->bytes_per_row
                                    bytesPerImage:params->bytes_per_image];
   return STATUS_SUCCESS;
@@ -1354,10 +1995,10 @@ static NTSTATUS
 _MTLCaptureManager_startCapture(void *obj) {
   struct unixcall_mtlcapturemanager_startcapture *params = obj;
   MTLCaptureDescriptor *desc = [[MTLCaptureDescriptor alloc] init];
-  const struct WMTCaptureInfo *info = params->info.ptr;
+  const struct WMTCaptureInfo *info = WMT_HOSTPTR(params->info.ptr);
   desc.destination = (MTLCaptureDestination)info->destination;
   desc.captureObject = (id)info->capture_object;
-  NSString *path_str = [[NSString alloc] initWithCString:info->output_url.ptr encoding:NSUTF8StringEncoding];
+  NSString *path_str = [[NSString alloc] initWithCString:WMT_HOSTPTR(info->output_url.ptr) encoding:NSUTF8StringEncoding];
   NSURL *url = [[NSURL alloc] initFileURLWithPath:path_str];
   desc.outputURL = url;
   [(MTLCaptureManager *)params->capture_manager startCaptureWithDescriptor:desc error:nil];
@@ -1421,7 +2062,7 @@ static NTSTATUS
 _MTLDevice_newTemporalScaler(void *obj) {
   struct unixcall_mtldevice_newfxtemporalscaler *params = obj;
   MTLFXTemporalScalerDescriptor *desc = [[MTLFXTemporalScalerDescriptor alloc] init];
-  const struct WMTFXTemporalScalerInfo *info = params->info.ptr;
+  const struct WMTFXTemporalScalerInfo *info = WMT_HOSTPTR(params->info.ptr);
   desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
   desc.outputTextureFormat = to_metal_pixel_format(info->output_format);
   desc.depthTextureFormat = to_metal_pixel_format(info->depth_format);
@@ -1464,13 +2105,18 @@ static NTSTATUS
 _MTLDevice_newSpatialScaler(void *obj) {
   struct unixcall_mtldevice_newfxspatialscaler *params = obj;
   MTLFXSpatialScalerDescriptor *desc = [[MTLFXSpatialScalerDescriptor alloc] init];
-  const struct WMTFXSpatialScalerInfo *info = params->info.ptr;
+  const struct WMTFXSpatialScalerInfo *info = WMT_HOSTPTR(params->info.ptr);
   desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
   desc.outputTextureFormat = to_metal_pixel_format(info->output_format);
   desc.inputWidth = info->input_width;
   desc.inputHeight = info->input_height;
   desc.outputWidth = info->output_width;
   desc.outputHeight = info->output_height;
+  /* FineWine: float back buffers are scRGB, HDR's linear form with values above 1.0; the
+   * default (perceptual) mode is for gamma-encoded 0-1 values. */
+  if (desc.colorTextureFormat == MTLPixelFormatRGBA16Float || desc.colorTextureFormat == MTLPixelFormatRGBA32Float ||
+      desc.colorTextureFormat == MTLPixelFormatRG11B10Float)
+    desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeHDR;
   params->ret = (obj_handle_t)[desc newSpatialScalerWithDevice:(id<MTLDevice>)params->device];
   [desc release];
   return STATUS_SUCCESS;
@@ -1487,7 +2133,7 @@ _MTLCommandBuffer_encodeTemporalScale(void *obj) {
   scaler.motionTexture = (id<MTLTexture>)params->motion;
   scaler.exposureTexture = (id<MTLTexture>)params->exposure;
   scaler.fence = (id<MTLFence>)params->fence;
-  const struct WMTFXTemporalScalerProps *props = params->props.ptr;
+  const struct WMTFXTemporalScalerProps *props = WMT_HOSTPTR(params->props.ptr);
   scaler.inputContentWidth = props->input_content_width;
   scaler.inputContentHeight = props->input_content_height;
   scaler.reset = props->reset;
@@ -1516,7 +2162,7 @@ _MTLCommandBuffer_encodeSpatialScale(void *obj) {
 static NTSTATUS
 _NSString_string(void *obj) {
   struct unixcall_nsstring_string *params = obj;
-  NSString *str = [NSString stringWithCString:params->buffer_ptr.ptr encoding:(NSStringEncoding)params->encoding];
+  NSString *str = [NSString stringWithCString:WMT_HOSTPTR(params->buffer_ptr.ptr) encoding:(NSStringEncoding)params->encoding];
   params->ret = (obj_handle_t)str;
   return STATUS_SUCCESS;
 }
@@ -1524,7 +2170,7 @@ _NSString_string(void *obj) {
 static NTSTATUS
 _NSString_alloc_init(void *obj) {
   struct unixcall_nsstring_string *params = obj;
-  NSString *str = [[NSString alloc] initWithCString:params->buffer_ptr.ptr encoding:(NSStringEncoding)params->encoding];
+  NSString *str = [[NSString alloc] initWithCString:WMT_HOSTPTR(params->buffer_ptr.ptr) encoding:(NSStringEncoding)params->encoding];
   params->ret = (obj_handle_t)str;
   return STATUS_SUCCESS;
 }
@@ -1624,7 +2270,7 @@ static NTSTATUS
 _MetalLayer_setProps(void *obj) {
   struct unixcall_generic_obj_constptr_noret *params = obj;
   CAMetalLayer *layer = (CAMetalLayer *)params->handle;
-  const struct WMTLayerProps *props = params->arg.ptr;
+  const struct WMTLayerProps *props = WMT_HOSTPTR(params->arg.ptr);
   execute_on_main(^{
     layer.device = (id<MTLDevice>)props->device;
     layer.opaque = props->opaque;
@@ -1641,7 +2287,7 @@ static NTSTATUS
 _MetalLayer_getProps(void *obj) {
   struct unixcall_generic_obj_ptr_noret *params = obj;
   CAMetalLayer *layer = (CAMetalLayer *)params->handle;
-  struct WMTLayerProps *props = params->arg.ptr;
+  struct WMTLayerProps *props = WMT_HOSTPTR(params->arg.ptr);
   props->device = (obj_handle_t)layer.device;
   props->opaque = layer.opaque;
   props->framebuffer_only = layer.framebufferOnly;
@@ -1650,6 +2296,25 @@ _MetalLayer_getProps(void *obj) {
   props->drawable_height = layer.drawableSize.height;
   props->drawable_width = layer.drawableSize.width;
   props->pixel_format = layer.pixelFormat;
+  {
+    /* FineWine: how many display pixels the layer covers, which is not its drawable size
+     * when a program renders smaller than its window (or Wine's Retina mode is off). */
+    CGSize size = layer.bounds.size;
+    CGFloat scale = 0;
+    id owner = layer.delegate;
+    if ([owner isKindOfClass:[NSView class]])
+      scale = [[(NSView *)owner window] backingScaleFactor];
+    if (scale <= 0)
+      scale = [[NSScreen mainScreen] backingScaleFactor];
+    if (scale <= 0)
+      scale = 1;
+    props->native_width = size.width * scale;
+    props->native_height = size.height * scale;
+    /* FineWine: with upscaling switched off the layer is said to have no size of its own,
+     * and a swap chain then leaves its picture to the window server as it always did. */
+    if (!finewine_upscaling_wanted())
+      props->native_width = props->native_height = 0;
+  }
   return STATUS_SUCCESS;
 }
 
@@ -1681,6 +2346,21 @@ struct macdrv_functions_t {
   void (*on_main_thread)(dispatch_block_t b);
 };
 
+#include <pthread.h>
+#include <stdlib.h>
+
+struct dxmt_metal_view_entry {
+  macdrv_view client_view;
+  macdrv_metal_view metal_view;
+  macdrv_metal_layer metal_layer;
+  unsigned int refcount;
+};
+
+static pthread_mutex_t dxmt_metal_view_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct dxmt_metal_view_entry *dxmt_metal_views = NULL;
+static size_t dxmt_metal_view_count = 0;
+static size_t dxmt_metal_view_cap = 0;
+
 static NTSTATUS
 _CreateMetalViewFromHWND(void *obj) {
   struct unixcall_create_metal_view_from_hwnd *params = obj;
@@ -1706,13 +2386,70 @@ _CreateMetalViewFromHWND(void *obj) {
   if (pfn_get_win_data && pfn_release_win_data && pfn_macdrv_view_create_metal_view &&
       pfn_macdrv_view_get_metal_layer) {
     struct macdrv_win_data *win_data = pfn_get_win_data((HWND)params->hwnd);
-    macdrv_metal_view view =
-        pfn_macdrv_view_create_metal_view(win_data->client_cocoa_view, (macdrv_metal_device)params->device);
-    params->ret_view = (obj_handle_t)view;
-    if (view) {
-      params->ret_layer = (obj_handle_t)pfn_macdrv_view_get_metal_layer(view);
+    if (win_data && win_data->client_cocoa_view) {
+      macdrv_view client_view = win_data->client_cocoa_view;
+      macdrv_metal_view view = NULL;
+      macdrv_metal_layer layer = NULL;
+
+      /* winemac.drv's newMetalViewWithDevice: returns a per-view singleton without retaining
+       * it, while macdrv_view_release_metal_view detaches and releases it. Refcount by
+       * client_cocoa_view so swapchain recreation on the same window does not orphan the
+       * live swapchain's Metal view. */
+      pthread_mutex_lock(&dxmt_metal_view_mutex);
+      for (size_t i = 0; i < dxmt_metal_view_count; i++) {
+        if (dxmt_metal_views[i].client_view == client_view) {
+          dxmt_metal_views[i].refcount++;
+          view = dxmt_metal_views[i].metal_view;
+          layer = dxmt_metal_views[i].metal_layer;
+          break;
+        }
+      }
+      pthread_mutex_unlock(&dxmt_metal_view_mutex);
+
+      if (!view) {
+        view = pfn_macdrv_view_create_metal_view(client_view, (macdrv_metal_device)params->device);
+        if (view) {
+          layer = pfn_macdrv_view_get_metal_layer(view);
+          pthread_mutex_lock(&dxmt_metal_view_mutex);
+          size_t existing = dxmt_metal_view_count;
+          for (size_t i = 0; i < dxmt_metal_view_count; i++) {
+            if (dxmt_metal_views[i].client_view == client_view || dxmt_metal_views[i].metal_view == view) {
+              existing = i;
+              break;
+            }
+          }
+          if (existing < dxmt_metal_view_count) {
+            dxmt_metal_views[existing].refcount++;
+            view = dxmt_metal_views[existing].metal_view;
+            layer = dxmt_metal_views[existing].metal_layer;
+          } else {
+            if (dxmt_metal_view_count == dxmt_metal_view_cap) {
+              size_t new_cap = dxmt_metal_view_cap ? dxmt_metal_view_cap * 2 : 16;
+              struct dxmt_metal_view_entry *grown =
+                  realloc(dxmt_metal_views, new_cap * sizeof(*dxmt_metal_views));
+              if (grown) {
+                dxmt_metal_views = grown;
+                dxmt_metal_view_cap = new_cap;
+              }
+            }
+            if (dxmt_metal_view_count < dxmt_metal_view_cap) {
+              dxmt_metal_views[dxmt_metal_view_count++] = (struct dxmt_metal_view_entry){
+                  .client_view = client_view,
+                  .metal_view = view,
+                  .metal_layer = layer,
+                  .refcount = 1,
+              };
+            }
+          }
+          pthread_mutex_unlock(&dxmt_metal_view_mutex);
+        }
+      }
+
+      params->ret_view = (obj_handle_t)view;
+      params->ret_layer = (obj_handle_t)layer;
     }
-    pfn_release_win_data(win_data);
+    if (win_data)
+      pfn_release_win_data(win_data);
   }
 
   return STATUS_SUCCESS;
@@ -1721,6 +2458,27 @@ _CreateMetalViewFromHWND(void *obj) {
 static NTSTATUS
 _ReleaseMetalView(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
+  macdrv_metal_view view = (macdrv_metal_view)params->handle;
+  if (!view)
+    return STATUS_SUCCESS;
+
+  bool should_release = true;
+  pthread_mutex_lock(&dxmt_metal_view_mutex);
+  for (size_t i = 0; i < dxmt_metal_view_count; i++) {
+    if (dxmt_metal_views[i].metal_view == view) {
+      if (dxmt_metal_views[i].refcount > 1) {
+        dxmt_metal_views[i].refcount--;
+        should_release = false;
+      } else {
+        dxmt_metal_views[i] = dxmt_metal_views[--dxmt_metal_view_count];
+      }
+      break;
+    }
+  }
+  pthread_mutex_unlock(&dxmt_metal_view_mutex);
+
+  if (!should_release)
+    return STATUS_SUCCESS;
 
   void (*pfn_macdrv_view_release_metal_view)(macdrv_metal_view v) = NULL;
 
@@ -1732,7 +2490,7 @@ _ReleaseMetalView(void *obj) {
   }
 
   if (pfn_macdrv_view_release_metal_view)
-    pfn_macdrv_view_release_metal_view((macdrv_metal_view)params->handle);
+    pfn_macdrv_view_release_metal_view(view);
 
   return STATUS_SUCCESS;
 }
@@ -1760,7 +2518,7 @@ static NTSTATUS
 thunk_SM50Compile(void *args) {
   struct sm50_compile_params *params = args;
 
-  params->ret = SM50Compile(params->shader, params->args, params->func_name, params->bitcode, params->error);
+  FW_COMPILE(params->ret = SM50Compile(params->shader, params->args, params->func_name, params->bitcode, params->error));
 
   return STATUS_SUCCESS;
 }
@@ -1805,9 +2563,9 @@ static NTSTATUS
 thunk_SM50CompileTessellationPipelineHull(void *args) {
   struct sm50_compile_tessellation_pipeline_hull_params *params = args;
 
-  params->ret = SM50CompileTessellationPipelineHull(
-      params->vertex, params->hull, params->hull_args, params->func_name, params->bitcode, params->error
-  );
+  FW_COMPILE(params->ret = SM50CompileTessellationPipelineHull(
+                 params->vertex, params->hull, params->hull_args, params->func_name, params->bitcode, params->error
+             ));
 
   return STATUS_SUCCESS;
 }
@@ -1816,9 +2574,9 @@ static NTSTATUS
 thunk_SM50CompileTessellationPipelineDomain(void *args) {
   struct sm50_compile_tessellation_pipeline_domain_params *params = args;
 
-  params->ret = SM50CompileTessellationPipelineDomain(
-      params->hull, params->domain, params->domain_args, params->func_name, params->bitcode, params->error
-  );
+  FW_COMPILE(params->ret = SM50CompileTessellationPipelineDomain(
+                 params->hull, params->domain, params->domain_args, params->func_name, params->bitcode, params->error
+             ));
 
   return STATUS_SUCCESS;
 }
@@ -1827,9 +2585,9 @@ static NTSTATUS
 thunk_SM50CompileGeometryPipelineVertex(void *args) {
   struct sm50_compile_geometry_pipeline_vertex_params *params = args;
 
-  params->ret = SM50CompileGeometryPipelineVertex(
-      params->vertex, params->geometry, params->vertex_args, params->func_name, params->bitcode, params->error
-  );
+  FW_COMPILE(params->ret = SM50CompileGeometryPipelineVertex(
+                 params->vertex, params->geometry, params->vertex_args, params->func_name, params->bitcode, params->error
+             ));
 
   return STATUS_SUCCESS;
 }
@@ -1838,9 +2596,9 @@ static NTSTATUS
 thunk_SM50CompileGeometryPipelineGeometry(void *args) {
   struct sm50_compile_geometry_pipeline_geometry_params *params = args;
 
-  params->ret = SM50CompileGeometryPipelineGeometry(
-      params->vertex, params->geometry, params->geometry_args, params->func_name, params->bitcode, params->error
-  );
+  FW_COMPILE(params->ret = SM50CompileGeometryPipelineGeometry(
+                 params->vertex, params->geometry, params->geometry_args, params->func_name, params->bitcode, params->error
+             ));
 
   return STATUS_SUCCESS;
 }
@@ -1868,7 +2626,7 @@ thunk_SM50GetArgumentsInfo(void *args) {
 
 static inline void *
 UInt32ToPtr(uint32_t v) {
-  return (void *)(uint64_t)v;
+  return wmt_host_ptr((void *)(uint64_t)v);
 }
 
 #ifndef DXMT_NATIVE
@@ -2089,10 +2847,10 @@ thunk32_SM50Compile(void *args) {
   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32 = UInt32ToPtr(params->args);
   sm50_compilation_argument32_convert(&first_arg, args32);
 
-  params->ret = SM50Compile(
-      params->shader, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
-      UInt32ToPtr(params->error)
-  );
+  FW_COMPILE(params->ret = SM50Compile(
+                 params->shader, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
+                 UInt32ToPtr(params->error)
+             ));
 
   sm50_compilation_argument32_free(&first_arg);
 
@@ -2124,10 +2882,10 @@ thunk32_SM50CompileTessellationPipelineHull(void *args) {
   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32 = UInt32ToPtr(params->hull_args);
   sm50_compilation_argument32_convert(&first_arg, args32);
 
-  params->ret = SM50CompileTessellationPipelineHull(
-      params->vertex, params->hull, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
-      UInt32ToPtr(params->error)
-  );
+  FW_COMPILE(params->ret = SM50CompileTessellationPipelineHull(
+                 params->vertex, params->hull, &first_arg, UInt32ToPtr(params->func_name),
+                 UInt32ToPtr(params->bitcode), UInt32ToPtr(params->error)
+             ));
 
   sm50_compilation_argument32_free(&first_arg);
 
@@ -2141,10 +2899,10 @@ thunk32_SM50CompileTessellationPipelineDomain(void *args) {
   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32 = UInt32ToPtr(params->domain_args);
   sm50_compilation_argument32_convert(&first_arg, args32);
 
-  params->ret = SM50CompileTessellationPipelineDomain(
-      params->hull, params->domain, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
-      UInt32ToPtr(params->error)
-  );
+  FW_COMPILE(params->ret = SM50CompileTessellationPipelineDomain(
+                 params->hull, params->domain, &first_arg, UInt32ToPtr(params->func_name),
+                 UInt32ToPtr(params->bitcode), UInt32ToPtr(params->error)
+             ));
 
   sm50_compilation_argument32_free(&first_arg);
 
@@ -2158,10 +2916,10 @@ thunk32_SM50CompileGeometryPipelineVertex(void *args) {
   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32 = UInt32ToPtr(params->vertex_args);
   sm50_compilation_argument32_convert(&first_arg, args32);
 
-  params->ret = SM50CompileGeometryPipelineVertex(
-      params->vertex, params->geometry, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
-      UInt32ToPtr(params->error)
-  );
+  FW_COMPILE(params->ret = SM50CompileGeometryPipelineVertex(
+                 params->vertex, params->geometry, &first_arg, UInt32ToPtr(params->func_name),
+                 UInt32ToPtr(params->bitcode), UInt32ToPtr(params->error)
+             ));
 
   sm50_compilation_argument32_free(&first_arg);
 
@@ -2175,10 +2933,10 @@ thunk32_SM50CompileGeometryPipelineGeometry(void *args) {
   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32 = UInt32ToPtr(params->geometry_args);
   sm50_compilation_argument32_convert(&first_arg, args32);
 
-  params->ret = SM50CompileGeometryPipelineGeometry(
-      params->vertex, params->geometry, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
-      UInt32ToPtr(params->error)
-  );
+  FW_COMPILE(params->ret = SM50CompileGeometryPipelineGeometry(
+                 params->vertex, params->geometry, &first_arg, UInt32ToPtr(params->func_name),
+                 UInt32ToPtr(params->bitcode), UInt32ToPtr(params->error)
+             ));
 
   sm50_compilation_argument32_free(&first_arg);
 
@@ -2214,7 +2972,7 @@ _MTLLogContainer_enumerate(void *obj) {
   struct unixcall_enumerate *params = obj;
   uint64_t count = 0;
   uint64_t read = 0;
-  id *buffer = params->buffer.ptr;
+  id *buffer = WMT_HOSTPTR(params->buffer.ptr);
   for (id _ in (id<MTLLogContainer>)params->enumerable) {
     if (count >= params->start) {
       if (count < params->start + params->buffer_size) {
@@ -2278,6 +3036,10 @@ _MetalLayer_setColorSpace(void *obj) {
     layer.colorspace = ref;
     layer.wantsExtendedDynamicRangeContent = WMT_COLORSPACE_IS_HDR(colorspace);
     CGColorSpaceRelease(ref);
+    /* FineWine: what the layer was given, for tests (tests/runtime/hdr-swapchain.c). */
+    if (getenv("FINEWINE_HDR_LOG"))
+      fprintf(stderr, "finewine-hdr: dxmt layer colorspace %d format %lu edr %d\n", (int)colorspace,
+              (unsigned long)layer.pixelFormat, (int)layer.wantsExtendedDynamicRangeContent);
   });
   params->ret = true;
   return STATUS_SUCCESS;
@@ -2374,18 +3136,104 @@ GetNSScreenForDisplayID(CGDirectDisplayID display_id) {
   return nil;
 }
 
+/* FineWine: the colour gamut of each display, kept until a display or a profile changes.
+ *
+ * ColorSyncProfileCreateWithDisplayID asks a system service about the display each time, and a
+ * DXGI output is made anew by every EnumOutputs and GetContainingOutput, which some games call
+ * every frame. An entry counts only while its generation is the current one; the callbacks
+ * below, which macOS runs on the main thread, just start a new generation. The generation is
+ * read before ColorSync is asked, so a change during the question leaves the answer stale. */
+struct fw_display_gamut {
+  CGDirectDisplayID display_id;
+  uint64_t generation; /* 0: unused */
+  struct WMTDisplayDescription desc; /* only the colours; the EDR values are asked for each time */
+};
+
+static struct fw_display_gamut fw_gamuts[8];
+static unsigned fw_gamut_next;
+static pthread_mutex_t fw_gamut_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t fw_gamut_generation = 1;
+
+static void
+fw_gamut_display_changed(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *user) {
+  atomic_fetch_add(&fw_gamut_generation, 1);
+}
+
+/* A new profile is heard of from AppKit: ColorSync's own notification for it
+ * (kColorSyncDisplayDeviceProfilesNotification) is not delivered on macOS 27. Wine's Mac driver
+ * runs the NSApplication these come from. */
+static void
+fw_gamut_watch_changes(void) {
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    @autoreleasepool {
+    CGDisplayRegisterReconfigurationCallback(fw_gamut_display_changed, NULL);
+    for (NSNotificationName name in
+         @[ NSScreenColorSpaceDidChangeNotification, NSApplicationDidChangeScreenParametersNotification ])
+      [[NSNotificationCenter defaultCenter] addObserverForName:name
+                                                        object:nil
+                                                         queue:nil
+                                                    usingBlock:^(NSNotification *note) {
+                                                      atomic_fetch_add(&fw_gamut_generation, 1);
+                                                    }];
+    }
+  });
+}
+
+static void
+fw_get_display_gamut(CGDirectDisplayID display_id, struct WMTDisplayDescription *desc_out) {
+  const unsigned count = sizeof(fw_gamuts) / sizeof(fw_gamuts[0]);
+  fw_gamut_watch_changes();
+  uint64_t generation = atomic_load(&fw_gamut_generation);
+
+  pthread_mutex_lock(&fw_gamut_lock);
+  for (unsigned i = 0; i < count; i++) {
+    if (fw_gamuts[i].generation == generation && fw_gamuts[i].display_id == display_id) {
+      *desc_out = fw_gamuts[i].desc;
+      pthread_mutex_unlock(&fw_gamut_lock);
+      return;
+    }
+  }
+  pthread_mutex_unlock(&fw_gamut_lock);
+
+  /* ColorSync is asked without the lock: it waits for another process. */
+  struct fw_display_gamut gamut = {.display_id = display_id, .generation = generation};
+  ColorSyncProfileRef profile = ColorSyncProfileCreateWithDisplayID(display_id);
+  if (!profile || !GetDisplayColorGamut(profile, &gamut.desc)) {
+    ColorSyncProfileRef fallback = ColorSyncProfileCreateWithName(kColorSyncGenericRGBProfile);
+    if (fallback) {
+      GetDisplayColorGamut(fallback, &gamut.desc);
+      CFRelease(fallback);
+    }
+  }
+
+  *desc_out = gamut.desc;
+
+  /* No profile at all may be a passing failure, so that answer is not kept. */
+  if (!profile)
+    return;
+  CFRelease(profile);
+
+  pthread_mutex_lock(&fw_gamut_lock);
+  unsigned slot = count;
+  for (unsigned i = 0; i < count && slot == count; i++) {
+    if (fw_gamuts[i].generation && fw_gamuts[i].display_id == display_id)
+      slot = i;
+  }
+  if (slot == count)
+    slot = fw_gamut_next++ % count;
+  if (fw_gamuts[slot].display_id != display_id || fw_gamuts[slot].generation <= generation)
+    fw_gamuts[slot] = gamut;
+  pthread_mutex_unlock(&fw_gamut_lock);
+}
+
 static NTSTATUS
 _WMTGetDisplayDescription(void *obj) {
   struct unixcall_generic_obj_ptr_noret *params = obj;
   CGDirectDisplayID display_id = params->handle;
-  struct WMTDisplayDescription *desc_out = params->arg.ptr;
-  ColorSyncProfileRef profile = ColorSyncProfileCreateWithDisplayID(display_id);
-  ColorSyncProfileRef fallback = NULL;
-  if (!profile || !GetDisplayColorGamut(profile, desc_out)) {
-    fallback = ColorSyncProfileCreateWithName(kColorSyncGenericRGBProfile);
-    if (fallback)
-      GetDisplayColorGamut(fallback, desc_out);
-  }
+  struct WMTDisplayDescription *desc_out = WMT_HOSTPTR(params->arg.ptr);
+  fw_get_display_gamut(display_id, desc_out);
+  /* The EDR values follow the screen's brightness, so they are always asked for. */
   @autoreleasepool {
   NSScreen *screen = GetNSScreenForDisplayID(display_id);
   if (screen) {
@@ -2400,10 +3248,6 @@ _WMTGetDisplayDescription(void *obj) {
     desc_out->maximum_potential_edr_color_component_value = 1.0;
   }
   }
-  if (profile)
-    CFRelease(profile);
-  if (fallback)
-    CFRelease(fallback);
   return STATUS_SUCCESS;
 }
 
@@ -2419,7 +3263,7 @@ static NTSTATUS
 _MetalLayer_getEDRValue(void *obj) {
   struct unixcall_generic_obj_ptr_noret *params = obj;
   CAMetalLayer *layer = (CAMetalLayer *)params->handle;
-  struct WMTEDRValue *value = params->arg.ptr;
+  struct WMTEDRValue *value = WMT_HOSTPTR(params->arg.ptr);
   value->maximum_edr_color_component_value = 1.0;
   value->maximum_potential_edr_color_component_value = 1.0;
 
@@ -2446,12 +3290,12 @@ static NTSTATUS
 _MTLLibrary_newFunctionWithConstants(void *obj) {
   struct unixcall_mtllibrary_newfunction_with_constants *params = obj;
   id<MTLLibrary> library = (id<MTLLibrary>)params->library;
-  NSString *name = [[NSString alloc] initWithCString:(char *)params->name.ptr encoding:NSUTF8StringEncoding];
-  struct WMTFunctionConstant *constants = (struct WMTFunctionConstant *)params->constants.ptr;
+  NSString *name = [[NSString alloc] initWithCString:(char *)WMT_HOSTPTR(params->name.ptr) encoding:NSUTF8StringEncoding];
+  struct WMTFunctionConstant *constants = (struct WMTFunctionConstant *)WMT_HOSTPTR(params->constants.ptr);
   NSError *err = NULL;
   MTLFunctionConstantValues *values = [[MTLFunctionConstantValues alloc] init];
   for (uint64_t i = 0; i < params->num_constants; i++)
-    [values setConstantValue:constants[i].data.ptr type:(MTLDataType)constants[i].type atIndex:constants[i].index];
+    [values setConstantValue:WMT_HOSTPTR(constants[i].data.ptr) type:(MTLDataType)constants[i].type atIndex:constants[i].index];
 
   params->ret = (obj_handle_t)[library newFunctionWithName:name constantValues:values error:&err];
   params->ret_error = (obj_handle_t)[err retain];
@@ -2464,7 +3308,7 @@ static NTSTATUS
 _WMTQueryDisplaySetting(void *obj) {
   struct unixcall_query_display_setting *params = obj;
   CGDirectDisplayID display_id = params->display_id;
-  struct WMTHDRMetadata *value = params->hdr_metadata.ptr;
+  struct WMTHDRMetadata *value = WMT_HOSTPTR(params->hdr_metadata.ptr);
   params->ret = false;
   struct DisplaySetting *setting = &g_display_settings[display_id == CGMainDisplayID()];
   if (setting->version) {
@@ -2479,7 +3323,7 @@ static NTSTATUS
 _WMTUpdateDisplaySetting(void *obj) {
   struct unixcall_update_display_setting *params = obj;
   CGDirectDisplayID display_id = params->display_id;
-  const struct WMTHDRMetadata *value = params->hdr_metadata.ptr;
+  const struct WMTHDRMetadata *value = WMT_HOSTPTR(params->hdr_metadata.ptr);
   struct DisplaySetting *setting = &g_display_settings[display_id == CGMainDisplayID()];
   if (value) {
     setting->hdr_metadata = *value;
@@ -2495,7 +3339,7 @@ static NTSTATUS
 _WMTQueryDisplaySettingForLayer(void *obj) {
   struct unixcall_query_display_setting_for_layer *params = obj;
   CAMetalLayer *layer = (CAMetalLayer *)params->layer;
-  struct WMTHDRMetadata *hdr_metadata_out = params->hdr_metadata.ptr;
+  struct WMTHDRMetadata *hdr_metadata_out = WMT_HOSTPTR(params->hdr_metadata.ptr);
 
   @autoreleasepool {
   params->version = 0;
@@ -2655,7 +3499,7 @@ _MTLDevice_newEvent(void *obj) {
 static NTSTATUS
 _MTLBuffer_updateContents(void *obj) {
   struct unixcall_mtlbuffer_updatecontents *params = obj;
-  memcpy((void *)((char *)[(id<MTLBuffer>)params->buffer contents] + params->offset), params->data.ptr, params->length);
+  memcpy((void *)((char *)[(id<MTLBuffer>)params->buffer contents] + params->offset), WMT_HOSTPTR(params->data.ptr), params->length);
   if ([(id<MTLBuffer>)params->buffer storageMode] == MTLStorageModeManaged)
     [(id<MTLBuffer>)params->buffer didModifyRange:NSMakeRange(params->offset, params->length)];
   return STATUS_SUCCESS;
@@ -2677,8 +3521,8 @@ _MTLDevice_newBinaryArchive(void *obj) {
   NSString *path_str = NULL;
   NSURL *url = NULL;
   MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
-  if (params->url.ptr != NULL) {
-    path_str = [[NSString alloc] initWithCString:params->url.ptr encoding:NSUTF8StringEncoding];
+  if (WMT_HOSTPTR(params->url.ptr) != NULL) {
+    path_str = [[NSString alloc] initWithCString:WMT_HOSTPTR(params->url.ptr) encoding:NSUTF8StringEncoding];
     url = [[NSURL alloc] initFileURLWithPath:path_str];
     desc.url = url;
   }
@@ -2696,7 +3540,7 @@ _MTLDevice_newBinaryArchive(void *obj) {
 static NTSTATUS
 _MTLBinaryArchive_serialize(void *obj) {
   struct unixcall_mtlbinaryarchive_serialize *params = obj;
-  NSString *path_str = [[NSString alloc] initWithCString:params->url.ptr encoding:NSUTF8StringEncoding];
+  NSString *path_str = [[NSString alloc] initWithCString:WMT_HOSTPTR(params->url.ptr) encoding:NSUTF8StringEncoding];
   NSURL *url = [[NSURL alloc] initFileURLWithPath:path_str];
   NSError *err = NULL;
   [(id<MTLBinaryArchive>)params->archive serializeToURL:url error:&err];
@@ -2709,7 +3553,7 @@ _MTLBinaryArchive_serialize(void *obj) {
 static NTSTATUS
 _DispatchData_alloc_init(void *obj) {
   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
-  params->ret = (obj_handle_t)dispatch_data_create((void *)params->handle, params->arg, NULL, NULL);
+  params->ret = (obj_handle_t)dispatch_data_create(wmt_host_ptr((void *)params->handle), params->arg, NULL, NULL);
   return STATUS_SUCCESS;
 }
 
@@ -2724,7 +3568,7 @@ static NTSTATUS
 _MTLDevice_newSharedTexture(void *obj) {
   struct unixcall_mtldevice_newtexture *params = obj;
   id<MTLDevice> device = (id<MTLDevice>)params->device;
-  struct WMTTextureInfo *info = params->info.ptr;
+  struct WMTTextureInfo *info = WMT_HOSTPTR(params->info.ptr);
 
   if (info->mach_port) {
     MTLSharedTextureHandle *handle = [[MTLSharedTextureHandle alloc] initWithMachPort:info->mach_port];
@@ -2862,8 +3706,8 @@ _MTLCounterSampleBuffer_resolveCounterRange(void *obj) {
   id<MTLCounterSampleBuffer> sample_buffer = (id<MTLCounterSampleBuffer>)params->sample_buffer;
 
   NSData *data = [sample_buffer resolveCounterRange:NSMakeRange(params->start, params->len)];
-  if (data && params->data_out.ptr) {
-    [data getBytes:params->data_out.ptr length:params->data_length];
+  if (data && WMT_HOSTPTR(params->data_out.ptr)) {
+    [data getBytes:WMT_HOSTPTR(params->data_out.ptr) length:params->data_length];
   }
   return STATUS_SUCCESS;
 }
@@ -2872,7 +3716,7 @@ static NTSTATUS
 _MTLCommandBuffer_blitCommandEncoderWithSampleBuffers(void *obj) {
   struct unixcall_mtlcommandbuffer_blitcommandencoderwithsamplebuffers *params = obj;
   id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->cmdbuf;
-  struct WMTSampleBufferAttachmentInfo *attachments = params->attachments.ptr;
+  struct WMTSampleBufferAttachmentInfo *attachments = WMT_HOSTPTR(params->attachments.ptr);
 
   MTLBlitPassDescriptor *blit_desc = [[MTLBlitPassDescriptor alloc] init];
   for (uint64_t i = 0; i < params->num_attachments; i++) {
@@ -2916,7 +3760,7 @@ _MTLCommandBuffer_property(void *obj) {
 static NTSTATUS
 _MTLDevice_newTileRenderPipelineState(void *obj) {
   struct unixcall_mtldevice_newrenderpso *params = obj;
-  const struct WMTTileRenderPipelineInfo *info = params->info.ptr;
+  const struct WMTTileRenderPipelineInfo *info = WMT_HOSTPTR(params->info.ptr);
   MTLTileRenderPipelineDescriptor *descriptor = [[MTLTileRenderPipelineDescriptor alloc] init];
 
   for (unsigned i = 0; i < 8; i++) {
@@ -2937,8 +3781,8 @@ _MTLDevice_newTileRenderPipelineState(void *obj) {
   MTLPipelineOption options = MTLPipelineOptionNone;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
   if (@available(macOS 15, *)) {
-    if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
-      descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+    if (info->num_binary_archives_for_lookup && WMT_HOSTPTR(info->binary_archives_for_lookup.ptr))
+      descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)WMT_HOSTPTR(info->binary_archives_for_lookup.ptr)
                                                       count:info->num_binary_archives_for_lookup];
     options = info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
   }
@@ -2978,7 +3822,7 @@ static NTSTATUS
 _MTLResidencySet_addAllocations(void *obj) {
   struct unixcall_mtlresidencyset_addallocations *params = obj;
   id<MTLResidencySet> set = (id<MTLResidencySet>)params->set;
-  [set addAllocations:(id<MTLAllocation> const *)params->allocations.ptr count:params->count];
+  [set addAllocations:(id<MTLAllocation> const *)WMT_HOSTPTR(params->allocations.ptr) count:params->count];
   return STATUS_SUCCESS;
 }
 
@@ -2986,7 +3830,7 @@ static NTSTATUS
 _MTLResidencySet_removeAllocations(void *obj) {
   struct unixcall_mtlresidencyset_addallocations *params = obj;
   id<MTLResidencySet> set = (id<MTLResidencySet>)params->set;
-  [set removeAllocations:(id<MTLAllocation> const *)params->allocations.ptr count:params->count];
+  [set removeAllocations:(id<MTLAllocation> const *)WMT_HOSTPTR(params->allocations.ptr) count:params->count];
   return STATUS_SUCCESS;
 }
 
@@ -3019,7 +3863,7 @@ static NTSTATUS
 _MTLDevice_newHeap(void *obj) {
   struct unixcall_mtldevice_newheap *params = obj;
   id<MTLDevice> device = (id<MTLDevice>)params->device;
-  struct WMTHeapInfo const *info = params->info.ptr;
+  struct WMTHeapInfo const *info = WMT_HOSTPTR(params->info.ptr);
   MTLHeapDescriptor *desc = [[MTLHeapDescriptor alloc] init];
   desc.resourceOptions = (MTLResourceOptions)info->options;
   desc.sparsePageSize = (MTLSparsePageSize)info->sparse_page_size;
@@ -3047,7 +3891,7 @@ static NTSTATUS
 _MTLDevice_heapTextureSizeAndAlign(void *obj) {
   struct unixcall_mtldevice_heaptexturesizeandalign *params = obj;
   id<MTLDevice> device = (id<MTLDevice>)params->device;
-  struct WMTTextureInfo *info = params->info.ptr;
+  struct WMTTextureInfo *info = WMT_HOSTPTR(params->info.ptr);
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
   fill_texture_descriptor(desc, info);
   MTLSizeAndAlign ret = [device heapTextureSizeAndAlignWithDescriptor:desc];
@@ -3061,14 +3905,14 @@ static NTSTATUS
 _MTLHeap_newBuffer(void *obj) {
   struct unixcall_mtlheap_newbuffer *params = obj;
   id<MTLHeap> heap = (id<MTLHeap>)params->heap;
-  struct WMTBufferInfo *info = params->info.ptr;
+  struct WMTBufferInfo *info = WMT_HOSTPTR(params->info.ptr);
   id<MTLBuffer> buffer;
   if (~params->offset == 0)
     buffer = [heap newBufferWithLength:info->length options:(enum MTLResourceOptions)info->options];
   else
     buffer =
         [heap newBufferWithLength:info->length options:(enum MTLResourceOptions)info->options offset:params->offset];
-  info->memory.ptr = [heap storageMode] == MTLStorageModePrivate ? NULL : [buffer contents];
+  info->memory.ptr = [heap storageMode] == MTLStorageModePrivate ? NULL : wmt_guest_ptr([buffer contents]);
 
   params->ret = (obj_handle_t)buffer;
   info->gpu_address = [buffer gpuAddress];
@@ -3079,7 +3923,7 @@ static NTSTATUS
 _MTLHeap_newTexture(void *obj) {
   struct unixcall_mtlheap_newtexture *params = obj;
   id<MTLHeap> heap = (id<MTLHeap>)params->heap;
-  struct WMTTextureInfo *info = params->info.ptr;
+  struct WMTTextureInfo *info = WMT_HOSTPTR(params->info.ptr);
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
   fill_texture_descriptor(desc, info);
 
@@ -3101,7 +3945,7 @@ _MTLDevice_newIndirectCommandBuffer(void *obj) {
   struct unixcall_mtldevice_newicb *params = obj;
   id<MTLDevice> device = (id<MTLDevice>)params->device;
 
-  struct WMTIndirectCommandBufferInfo *info = params->info.ptr;
+  struct WMTIndirectCommandBufferInfo *info = WMT_HOSTPTR(params->info.ptr);
 
   MTLIndirectCommandBufferDescriptor *desc = [[MTLIndirectCommandBufferDescriptor alloc] init];
 
@@ -3145,7 +3989,7 @@ _MTLDevice_newLibraryWithSource(void *obj) {
   struct unixcall_mtldevice_newlibrarywithsource *params = obj;
   id<MTLDevice> device = (id<MTLDevice>)params->device;
   NSString *source =
-      [[NSString alloc] initWithBytes:params->source.ptr length:params->length encoding:NSASCIIStringEncoding];
+      [[NSString alloc] initWithBytes:WMT_HOSTPTR(params->source.ptr) length:params->length encoding:NSASCIIStringEncoding];
   NSError *err = NULL;
   MTLCompileOptions * options = [[MTLCompileOptions alloc] init];
   options.languageVersion = MTLLanguageVersion3_1;
@@ -3159,7 +4003,7 @@ _MTLDevice_newLibraryWithSource(void *obj) {
 static NTSTATUS
 _MTLTexture_getBytes(void *obj) {
   struct unixcall_mtltexture_replaceregion *params = obj;
-  [(id<MTLTexture>)params->texture getBytes:params->data.ptr
+  [(id<MTLTexture>)params->texture getBytes:WMT_HOSTPTR(params->data.ptr)
                                 bytesPerRow:params->bytes_per_row
                               bytesPerImage:params->bytes_per_image
                                  fromRegion:MTLRegionMake3D(
@@ -3180,6 +4024,13 @@ NTSTATUS _CacheReader_get(void *obj);
 NTSTATUS _CacheWriter_alloc_init(void *obj);
 NTSTATUS _CacheWriter_set(void *obj);
 NTSTATUS _WMTSetMetalShaderCachePath(void *obj);
+
+static NTSTATUS
+_WMTSetShaderCompileThread(void *obj) {
+  (void)obj;
+  fw_game_compile_thread = 1;
+  return STATUS_SUCCESS;
+}
 
 const void *__wine_unix_call_funcs[] = {
     &_NSObject_retain,
@@ -3328,6 +4179,7 @@ const void *__wine_unix_call_funcs[] = {
     &_MTLDevice_newIndirectCommandBuffer,
     &_MTLDevice_newLibraryWithSource,
     &_MTLTexture_getBytes,
+    &_WMTSetShaderCompileThread,
 };
 
 #ifndef DXMT_NATIVE
@@ -3478,5 +4330,6 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_MTLDevice_newIndirectCommandBuffer,
     &_MTLDevice_newLibraryWithSource,
     &_MTLTexture_getBytes,
+    &_WMTSetShaderCompileThread,
 };
 #endif

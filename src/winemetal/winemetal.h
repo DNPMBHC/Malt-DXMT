@@ -1773,6 +1773,9 @@ struct WMTLayerProps {
   bool display_sync_enabled;
   bool framebuffer_only;
   enum WMTPixelFormat pixel_format;
+  /* FineWine: the size of the layer on screen in display pixels; filled in by getProps only */
+  double native_width;
+  double native_height;
 };
 
 WINEMETAL_API void MetalLayer_setProps(obj_handle_t layer, const struct WMTLayerProps *props);
@@ -2147,5 +2150,9 @@ WINEMETAL_API void MTLTexture_getBytes(
     obj_handle_t texture, struct WMTOrigin origin, struct WMTSize size, uint64_t level, uint64_t slice,
     struct WMTMemoryPointer data, uint64_t bytes_per_row, uint64_t bytes_per_image
 );
+
+/* FineWine: marks the calling thread as one that compiles the game's pipelines, so that the
+ * pipeline states it makes count toward the overlay shown while shaders compile. */
+WINEMETAL_API void WMTSetShaderCompileThread(void);
 
 #endif

@@ -41,7 +41,9 @@ namespace dxmt {
 
 
   const static ProfileList g_profiles = {{
-    { R"(\\(GenshinImpact|YuanShen|ZenlessZoneZero)\.exe$)", {{
+    /* FineWine: Honkai: Star Rail gets the identity its two sister games get. Without it the
+     * game is told "Apple M5" with vendor and device id 0. */
+    { R"(\\(GenshinImpact|YuanShen|ZenlessZoneZero|StarRail)\.exe$)", {{
       { "dxgi.customDeviceDesc",   "AMD Radeon Pro 5300M" },
       { "dxgi.customVendorId",     "1002" },
       { "dxgi.customDeviceId",     "7340" },
@@ -58,6 +60,11 @@ namespace dxmt {
     }} },
     /** Shadow of the Tomb Raider */
     { R"(\\SotTR\.exe$)", {{
+      { "d3d11.defuseFma",   "True" },
+    }} },
+    /* FineWine: God of War (2018). Its G-buffer pass tests depth EQUAL against a depth prepass;
+     * pixels whose position differs in the last bit are dropped (white specks on characters). */
+    { R"(\\GoW\.exe$)", {{
       { "d3d11.defuseFma",   "True" },
     }} },
     /** Helldivers 2 */

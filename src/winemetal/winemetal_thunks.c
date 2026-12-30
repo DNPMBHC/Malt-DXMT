@@ -1331,3 +1331,8 @@ MTLTexture_getBytes(
   params.bytes_per_image = bytes_per_image;
   UNIX_CALL(145, &params);
 }
+
+WINEMETAL_API void
+WMTSetShaderCompileThread(void) {
+  UNIX_CALL(146, NULL);
+}

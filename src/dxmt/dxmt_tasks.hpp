@@ -2,6 +2,7 @@
 
 #include "thread.hpp"
 #include "util_win32_compat.h"
+#include "winemetal.h"
 #include <atomic>
 #include <queue>
 #include <unordered_map>
@@ -72,6 +73,9 @@ void
 task_scheduler<Task>::worker_func() {
   struct task_trait<Task> task_trait;
   std::vector<Task> continuation_buffer;
+  // FineWine: the pipelines this thread makes are the game's, and count toward the overlay
+  // shown while shaders compile.
+  WMTSetShaderCompileThread();
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
   while (!destroyed.load()) {
     Task task;
