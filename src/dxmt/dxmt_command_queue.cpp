@@ -188,6 +188,7 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
     chunk.encode(legacy_cmdbuf, this->argument_encoding_ctx);
     chunk.mailbox_tickets = this->argument_encoding_ctx.takeMailboxTickets();
     chunk.present_completions = this->argument_encoding_ctx.takePresentCompletions();
+    chunk.mixed_m4_legacy = !argument_encoding_ctx.lastFlushUsedPureM4() && (chunk.attached_cmdbuf.handle != NULL_OBJECT_HANDLE);
     if (!argument_encoding_ctx.lastFlushUsedPureM4()) {
       if (chunk.attached_cmdbuf.handle) {
         if (completion_monitor_)
@@ -249,6 +250,7 @@ CommandQueue::WaitForFinishThread() {
   uint64_t acc_gpu_frame_id = ~0ull;
   uint64_t acc_gpu_dur_ns = 0;
   uint64_t acc_gpu_end_ns = 0;
+  uint64_t prev_m4_gpu_ns_total = 0;
   bool overflow_recovery = false;
   static const bool fetch_cmdbuf_logs = []() {
     auto v = env::getEnvVar("DXMT_METAL_LOGS");
@@ -300,6 +302,24 @@ CommandQueue::WaitForFinishThread() {
         acc_gpu_end_ns = 0;
         acc_gpu_frame_id = ~0ull;
       }
+      if (auto m4b = argument_encoding_ctx.m4BackendHandle(); m4b != NULL_OBJECT_HANDLE) {
+        if (chunk.mixed_m4_legacy) {
+          struct WMT4BackendInfo m4info{};
+          WMT4Backend_getInfo(m4b, &m4info);
+          if (m4info.gpu_ns_total >= prev_m4_gpu_ns_total) {
+            uint64_t delta_m4_ns = m4info.gpu_ns_total - prev_m4_gpu_ns_total;
+            if (delta_m4_ns < 5000000000ull)
+              completed_gpu_dur_ns[slot] += delta_m4_ns;
+          }
+          prev_m4_gpu_ns_total = m4info.gpu_ns_total;
+        } else {
+          struct WMT4BackendInfo m4info{};
+          WMT4Backend_getInfo(m4b, &m4info);
+          if (m4info.gpu_ns_total > prev_m4_gpu_ns_total)
+            prev_m4_gpu_ns_total = m4info.gpu_ns_total;
+        }
+      }
+      chunk.mixed_m4_legacy = false;
       if (completed_gpu_dur_ns[slot] > 0) {
         acc_gpu_frame_id = chunk.frame_;
         acc_gpu_dur_ns += completed_gpu_dur_ns[slot];

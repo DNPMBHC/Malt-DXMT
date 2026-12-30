@@ -130,6 +130,7 @@ public:
   uint64_t resource_initializer_event_id;
   std::vector<Presenter::MailboxTicket> mailbox_tickets;
   std::vector<PresentCompletion> present_completions;
+  bool mixed_m4_legacy = false;
 
 private:
   CommandQueue *queue;
@@ -151,6 +152,7 @@ public:
     ref_tracker.clear();
     mailbox_tickets.clear();
     present_completions.clear();
+    mixed_m4_legacy = false;
     attached_cmdbuf = nullptr;
   }
 };

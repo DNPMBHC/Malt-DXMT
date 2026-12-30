@@ -7818,6 +7818,8 @@ _WMT4Backend_getInfo(void *obj) {
       info->state_skip_count = b->state_skip_count;
       info->fallback_residency_adds = b->fallback_rs_adds;
       info->max_allocator_bytes = b->max_alloc_bytes;
+      info->gpu_ns_total = atomic_load_explicit(&b->gpu_ns_total, memory_order_relaxed);
+      info->gpu_commit_count = atomic_load_explicit(&b->gpu_commit_count, memory_order_relaxed);
     }
   }
 #endif

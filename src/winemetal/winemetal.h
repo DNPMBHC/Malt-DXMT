@@ -2261,6 +2261,8 @@ struct WMT4BackendInfo {
   uint64_t state_skip_count;
   uint64_t fallback_residency_adds;
   uint64_t max_allocator_bytes;
+  uint64_t gpu_ns_total;
+  uint64_t gpu_commit_count;
 };
 
 struct WMT4EventWait {

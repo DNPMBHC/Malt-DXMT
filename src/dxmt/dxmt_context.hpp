@@ -586,6 +586,7 @@ public:
     completion_seq_ = seq;
   }
   bool lastFlushUsedPureM4() const noexcept { return last_flush_pure_m4_; }
+  obj_handle_t m4BackendHandle() const noexcept { return m4_backend_; }
   bool hasPendingTimestamps() const noexcept { return timestamp_state_.hasPendingSamples(); }
 
   template <PipelineStage stage, PipelineKind kind>
