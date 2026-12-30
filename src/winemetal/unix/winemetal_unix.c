@@ -956,12 +956,11 @@ _MTLCommandBuffer_computeCommandEncoder(void *obj) {
   return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MTLCommandBuffer_renderCommandEncoder(void *obj) {
-  struct unixcall_generic_obj_uint64_obj_ret *params = obj;
-  struct WMTRenderPassInfo *info = (struct WMTRenderPassInfo *)wmt_host_ptr((void *)params->arg);
+static MTLRenderPassDescriptor *
+build_render_pass_descriptor(const struct WMTRenderPassInfo *info, int continuation, int suppress_resolve) {
   MTLRenderPassDescriptor *descriptor = [[MTLRenderPassDescriptor alloc] init];
   for (unsigned i = 0; i < 8; i++) {
+    id<MTLTexture> tex = (id<MTLTexture>)info->colors[i].texture;
     descriptor.colorAttachments[i].clearColor = MTLClearColorMake(
         info->colors[i].clear_color.r, info->colors[i].clear_color.g, info->colors[i].clear_color.b,
         info->colors[i].clear_color.a
@@ -969,10 +968,18 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
     descriptor.colorAttachments[i].level = info->colors[i].level;
     descriptor.colorAttachments[i].slice = info->colors[i].slice;
     descriptor.colorAttachments[i].depthPlane = info->colors[i].depth_plane;
-    descriptor.colorAttachments[i].texture = (id<MTLTexture>)info->colors[i].texture;
-    descriptor.colorAttachments[i].loadAction = (MTLLoadAction)info->colors[i].load_action;
-    descriptor.colorAttachments[i].storeAction = (MTLStoreAction)info->colors[i].store_action;
-    descriptor.colorAttachments[i].resolveTexture = (id<MTLTexture>)info->colors[i].resolve_texture;
+    descriptor.colorAttachments[i].texture = tex;
+    descriptor.colorAttachments[i].loadAction =
+        (continuation && tex) ? MTLLoadActionLoad : (MTLLoadAction)info->colors[i].load_action;
+    MTLStoreAction sa = (MTLStoreAction)info->colors[i].store_action;
+    id<MTLTexture> rtex = (id<MTLTexture>)info->colors[i].resolve_texture;
+    if (suppress_resolve && tex) {
+      if (sa == MTLStoreActionStoreAndMultisampleResolve)
+        sa = MTLStoreActionStore;
+      rtex = nil;
+    }
+    descriptor.colorAttachments[i].storeAction = sa;
+    descriptor.colorAttachments[i].resolveTexture = rtex;
     descriptor.colorAttachments[i].resolveLevel = info->colors[i].resolve_level;
     descriptor.colorAttachments[i].resolveSlice = info->colors[i].resolve_slice;
     descriptor.colorAttachments[i].resolveDepthPlane = info->colors[i].resolve_depth_plane;
@@ -984,8 +991,9 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
     descriptor.depthAttachment.level = info->depth.level;
     descriptor.depthAttachment.slice = info->depth.slice;
     descriptor.depthAttachment.texture = (id<MTLTexture>)info->depth.texture;
-    descriptor.depthAttachment.loadAction = (MTLLoadAction)info->depth.load_action;
-    descriptor.depthAttachment.storeAction = (MTLStoreAction)info->depth.store_action;
+    descriptor.depthAttachment.loadAction = continuation ? MTLLoadActionLoad : (MTLLoadAction)info->depth.load_action;
+    descriptor.depthAttachment.storeAction =
+        suppress_resolve ? MTLStoreActionStore : (MTLStoreAction)info->depth.store_action;
   }
 
   if (info->stencil.texture) {
@@ -994,8 +1002,10 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
     descriptor.stencilAttachment.level = info->stencil.level;
     descriptor.stencilAttachment.slice = info->stencil.slice;
     descriptor.stencilAttachment.texture = (id<MTLTexture>)info->stencil.texture;
-    descriptor.stencilAttachment.loadAction = (MTLLoadAction)info->stencil.load_action;
-    descriptor.stencilAttachment.storeAction = (MTLStoreAction)info->stencil.store_action;
+    descriptor.stencilAttachment.loadAction =
+        continuation ? MTLLoadActionLoad : (MTLLoadAction)info->stencil.load_action;
+    descriptor.stencilAttachment.storeAction =
+        suppress_resolve ? MTLStoreActionStore : (MTLStoreAction)info->stencil.store_action;
   }
 
   descriptor.defaultRasterSampleCount = info->default_raster_sample_count;
@@ -1008,9 +1018,15 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
     descriptor.tileWidth = info->tile_width;
     descriptor.tileHeight = info->tile_height;
   }
+  return descriptor;
+}
 
+static NTSTATUS
+_MTLCommandBuffer_renderCommandEncoder(void *obj) {
+  struct unixcall_generic_obj_uint64_obj_ret *params = obj;
+  struct WMTRenderPassInfo *info = (struct WMTRenderPassInfo *)wmt_host_ptr((void *)params->arg);
+  MTLRenderPassDescriptor *descriptor = build_render_pass_descriptor(info, 0, 0);
   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle renderCommandEncoderWithDescriptor:descriptor];
-
   [descriptor release];
   return STATUS_SUCCESS;
 }
@@ -1300,11 +1316,8 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
   return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MTLBlitCommandEncoder_encodeCommands(void *obj) {
-  struct unixcall_generic_obj_cmd_noret *params = obj;
-  const struct wmtcmd_base *next = WMT_HOSTPTR(params->cmd_head.ptr);
-  id<MTLBlitCommandEncoder> encoder = (id<MTLBlitCommandEncoder>)params->encoder;
+static void
+encode_blit_commands(id<MTLBlitCommandEncoder> encoder, const struct wmtcmd_base *next) {
   while (next) {
     switch ((enum WMTBlitCommandType)next->type) {
     default:
@@ -1431,14 +1444,17 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
 
     next = WMT_HOSTPTR(next->next.ptr);
   }
-  return STATUS_SUCCESS;
 }
 
 static NTSTATUS
-_MTLComputeCommandEncoder_encodeCommands(void *obj) {
+_MTLBlitCommandEncoder_encodeCommands(void *obj) {
   struct unixcall_generic_obj_cmd_noret *params = obj;
-  const struct wmtcmd_base *next = WMT_HOSTPTR(params->cmd_head.ptr);
-  id<MTLComputeCommandEncoder> encoder = (id<MTLComputeCommandEncoder>)params->encoder;
+  encode_blit_commands((id<MTLBlitCommandEncoder>)params->encoder, WMT_HOSTPTR(params->cmd_head.ptr));
+  return STATUS_SUCCESS;
+}
+
+static void
+encode_compute_commands(id<MTLComputeCommandEncoder> encoder, const struct wmtcmd_base *next) {
   MTLSize threadgroup_size = {0, 0, 0};
   while (next) {
     switch ((enum WMTComputeCommandType)next->type) {
@@ -1522,14 +1538,99 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
 
     next = WMT_HOSTPTR(next->next.ptr);
   }
-  return STATUS_SUCCESS;
 }
 
 static NTSTATUS
-_MTLRenderCommandEncoder_encodeCommands(void *obj) {
+_MTLComputeCommandEncoder_encodeCommands(void *obj) {
   struct unixcall_generic_obj_cmd_noret *params = obj;
-  const struct wmtcmd_base *next = WMT_HOSTPTR(params->cmd_head.ptr);
-  id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)params->encoder;
+  encode_compute_commands((id<MTLComputeCommandEncoder>)params->encoder, WMT_HOSTPTR(params->cmd_head.ptr));
+  return STATUS_SUCCESS;
+}
+
+struct mtl_render_state_shadow {
+  uint32_t vbuf_mask, fbuf_mask, mbuf_mask, obuf_mask, ftex_mask;
+  id<MTLBuffer> vbuf[31], fbuf[31], mbuf[31], obuf[31];
+  uint64_t voff[31], foff[31], moff[31], ooff[31];
+  id<MTLTexture> ftex[31];
+  id<MTLRenderPipelineState> pso;
+  id<MTLDepthStencilState> dss;
+  uint8_t has_dss, has_stencil_ref, stencil_ref, has_raster;
+  uint8_t fill_mode, cull_mode, depth_clip_mode, winding;
+  float depth_bias, slope_scale, depth_bias_clamp;
+  uint8_t has_viewports, has_single_viewport, has_scissors, has_single_scissor;
+  uint32_t viewport_count, scissor_count;
+  const MTLViewport *viewports_ptr;
+  MTLViewport single_viewport;
+  const MTLScissorRect *scissors_ptr;
+  MTLScissorRect single_scissor;
+  uint8_t has_blend, has_vis;
+  float blend_r, blend_g, blend_b, blend_a;
+  uint32_t vis_mode;
+  uint64_t vis_offset;
+};
+
+static void
+replay_render_state_shadow(id<MTLRenderCommandEncoder> encoder, const struct mtl_render_state_shadow *s) {
+  for (uint32_t i = 0; i < 31; i++) {
+    if (s->vbuf_mask & (1u << i))
+      [encoder setVertexBuffer:s->vbuf[i] offset:s->voff[i] atIndex:i];
+    if (s->fbuf_mask & (1u << i))
+      [encoder setFragmentBuffer:s->fbuf[i] offset:s->foff[i] atIndex:i];
+    if (s->mbuf_mask & (1u << i))
+      [encoder setMeshBuffer:s->mbuf[i] offset:s->moff[i] atIndex:i];
+    if (s->obuf_mask & (1u << i))
+      [encoder setObjectBuffer:s->obuf[i] offset:s->ooff[i] atIndex:i];
+    if (s->ftex_mask & (1u << i))
+      [encoder setFragmentTexture:s->ftex[i] atIndex:i];
+  }
+  if (s->pso)
+    [encoder setRenderPipelineState:s->pso];
+  if (s->has_dss)
+    [encoder setDepthStencilState:s->dss];
+  if (s->has_stencil_ref)
+    [encoder setStencilReferenceValue:s->stencil_ref];
+  if (s->has_raster) {
+    [encoder setTriangleFillMode:(MTLTriangleFillMode)s->fill_mode];
+    [encoder setCullMode:(MTLCullMode)s->cull_mode];
+    [encoder setDepthClipMode:(MTLDepthClipMode)s->depth_clip_mode];
+    [encoder setDepthBias:s->depth_bias slopeScale:s->slope_scale clamp:s->depth_bias_clamp];
+    [encoder setFrontFacingWinding:(MTLWinding)s->winding];
+  }
+  if (s->has_viewports && s->viewports_ptr)
+    [encoder setViewports:s->viewports_ptr count:s->viewport_count];
+  if (s->has_single_viewport)
+    [encoder setViewport:s->single_viewport];
+  if (s->has_scissors && s->scissors_ptr)
+    [encoder setScissorRects:s->scissors_ptr count:s->scissor_count];
+  if (s->has_single_scissor)
+    [encoder setScissorRect:s->single_scissor];
+  if (s->has_blend)
+    [encoder setBlendColorRed:s->blend_r green:s->blend_g blue:s->blend_b alpha:s->blend_a];
+  if (s->has_vis)
+    [encoder setVisibilityResultMode:(MTLVisibilityResultMode)s->vis_mode offset:s->vis_offset];
+}
+
+static uint32_t
+count_render_splits(const struct wmtcmd_base *next) {
+  uint32_t splits = 0;
+  while (next) {
+    if ((enum WMTRenderCommandType)next->type == WMTRenderCommandSplitPass)
+      splits++;
+    next = WMT_HOSTPTR(next->next.ptr);
+  }
+  return splits;
+}
+
+static void
+encode_render_commands_ex(
+    id<MTLCommandBuffer> cmdbuf,
+    const struct WMTRenderPassInfo *rinfo,
+    id<MTLRenderCommandEncoder> *io_encoder,
+    const struct wmtcmd_base *next,
+    struct mtl_render_state_shadow *shadow,
+    uint32_t remaining_splits
+) {
+  id<MTLRenderCommandEncoder> encoder = *io_encoder;
   while (next) {
     switch ((enum WMTRenderCommandType)next->type) {
     default:
@@ -1537,6 +1638,29 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     case WMTRenderCommandNop:
       break;
+    case WMTRenderCommandSplitPass: {
+      struct wmtcmd_render_split_pass *body = (struct wmtcmd_render_split_pass *)next;
+      if (cmdbuf && rinfo && remaining_splits > 0) {
+        id<MTLFence> fence = (id<MTLFence>)body->fence;
+        if (fence)
+          [encoder updateFence:fence afterStages:MTLRenderStageFragment];
+        [encoder endEncoding];
+        remaining_splits--;
+        MTLRenderPassDescriptor *cont_desc = build_render_pass_descriptor(rinfo, 1, remaining_splits > 0 ? 1 : 0);
+        encoder = [cmdbuf renderCommandEncoderWithDescriptor:cont_desc];
+        [cont_desc release];
+        if (fence)
+          [encoder waitForFence:fence beforeStages:(MTLRenderStageVertex | MTLRenderStageObject | MTLRenderStageMesh)];
+        if (shadow)
+          replay_render_state_shadow(encoder, shadow);
+        *io_encoder = encoder;
+      } else {
+        [encoder memoryBarrierWithScope:(MTLBarrierScopeBuffers | MTLBarrierScopeTextures)
+                            afterStages:MTLRenderStageFragment
+                           beforeStages:MTLRenderStageVertex];
+      }
+      break;
+    }
     case WMTRenderCommandUseResource: {
       struct wmtcmd_render_useresource *body = (struct wmtcmd_render_useresource *)next;
       [encoder useResource:(id<MTLResource>)body->resource
@@ -1547,41 +1671,69 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     case WMTRenderCommandSetVertexBuffer: {
       struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
       [encoder setVertexBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
+      if (shadow && body->index < 31) {
+        shadow->vbuf_mask |= (1u << body->index);
+        shadow->vbuf[body->index] = (id<MTLBuffer>)body->buffer;
+        shadow->voff[body->index] = body->offset;
+      }
       break;
     }
     case WMTRenderCommandSetVertexBufferOffset: {
       struct wmtcmd_render_setbufferoffset *body = (struct wmtcmd_render_setbufferoffset *)next;
       [encoder setVertexBufferOffset:body->offset atIndex:body->index];
+      if (shadow && body->index < 31)
+        shadow->voff[body->index] = body->offset;
       break;
     }
     case WMTRenderCommandSetFragmentBuffer: {
       struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
       [encoder setFragmentBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
+      if (shadow && body->index < 31) {
+        shadow->fbuf_mask |= (1u << body->index);
+        shadow->fbuf[body->index] = (id<MTLBuffer>)body->buffer;
+        shadow->foff[body->index] = body->offset;
+      }
       break;
     }
     case WMTRenderCommandSetFragmentBufferOffset: {
       struct wmtcmd_render_setbufferoffset *body = (struct wmtcmd_render_setbufferoffset *)next;
       [encoder setFragmentBufferOffset:body->offset atIndex:body->index];
+      if (shadow && body->index < 31)
+        shadow->foff[body->index] = body->offset;
       break;
     }
     case WMTRenderCommandSetMeshBuffer: {
       struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
       [encoder setMeshBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
+      if (shadow && body->index < 31) {
+        shadow->mbuf_mask |= (1u << body->index);
+        shadow->mbuf[body->index] = (id<MTLBuffer>)body->buffer;
+        shadow->moff[body->index] = body->offset;
+      }
       break;
     }
     case WMTRenderCommandSetMeshBufferOffset: {
       struct wmtcmd_render_setbufferoffset *body = (struct wmtcmd_render_setbufferoffset *)next;
       [encoder setMeshBufferOffset:body->offset atIndex:body->index];
+      if (shadow && body->index < 31)
+        shadow->moff[body->index] = body->offset;
       break;
     }
     case WMTRenderCommandSetObjectBuffer: {
       struct wmtcmd_render_setbuffer *body = (struct wmtcmd_render_setbuffer *)next;
       [encoder setObjectBuffer:(id<MTLBuffer>)body->buffer offset:body->offset atIndex:body->index];
+      if (shadow && body->index < 31) {
+        shadow->obuf_mask |= (1u << body->index);
+        shadow->obuf[body->index] = (id<MTLBuffer>)body->buffer;
+        shadow->ooff[body->index] = body->offset;
+      }
       break;
     }
     case WMTRenderCommandSetObjectBufferOffset: {
       struct wmtcmd_render_setbufferoffset *body = (struct wmtcmd_render_setbufferoffset *)next;
       [encoder setObjectBufferOffset:body->offset atIndex:body->index];
+      if (shadow && body->index < 31)
+        shadow->ooff[body->index] = body->offset;
       break;
     }
     case WMTRenderCommandSetFragmentBytes: {
@@ -1592,6 +1744,10 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     case WMTRenderCommandSetFragmentTexture: {
       struct wmtcmd_render_settexture *body = (struct wmtcmd_render_settexture *)next;
       [encoder setFragmentTexture:(id<MTLTexture>)body->texture atIndex:body->index];
+      if (shadow && body->index < 31) {
+        shadow->ftex_mask |= (1u << body->index);
+        shadow->ftex[body->index] = (id<MTLTexture>)body->texture;
+      }
       break;
     }
     case WMTRenderCommandSetRasterizerState: {
@@ -1601,53 +1757,114 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       [encoder setDepthClipMode:(MTLDepthClipMode)body->depth_clip_mode];
       [encoder setDepthBias:body->depth_bias slopeScale:body->scole_scale clamp:body->depth_bias_clamp];
       [encoder setFrontFacingWinding:(MTLWinding)body->winding];
+      if (shadow) {
+        shadow->has_raster = 1;
+        shadow->fill_mode = (uint8_t)body->fill_mode;
+        shadow->cull_mode = (uint8_t)body->cull_mode;
+        shadow->depth_clip_mode = (uint8_t)body->depth_clip_mode;
+        shadow->depth_bias = body->depth_bias;
+        shadow->slope_scale = body->scole_scale;
+        shadow->depth_bias_clamp = body->depth_bias_clamp;
+        shadow->winding = (uint8_t)body->winding;
+      }
       break;
     }
     case WMTRenderCommandSetViewports: {
       struct wmtcmd_render_setviewports *body = (struct wmtcmd_render_setviewports *)next;
-      [encoder setViewports:(const MTLViewport *)WMT_HOSTPTR(body->viewports.ptr) count:body->viewport_count];
+      const MTLViewport *vps = (const MTLViewport *)WMT_HOSTPTR(body->viewports.ptr);
+      [encoder setViewports:vps count:body->viewport_count];
+      if (shadow) {
+        shadow->has_viewports = 1;
+        shadow->has_single_viewport = 0;
+        shadow->viewports_ptr = vps;
+        shadow->viewport_count = body->viewport_count;
+      }
       break;
     }
     case WMTRenderCommandSetScissorRects: {
       struct wmtcmd_render_setscissorrects *body = (struct wmtcmd_render_setscissorrects *)next;
-      [encoder setScissorRects:(const MTLScissorRect *)WMT_HOSTPTR(body->scissor_rects.ptr) count:body->rect_count];
+      const MTLScissorRect *srs = (const MTLScissorRect *)WMT_HOSTPTR(body->scissor_rects.ptr);
+      [encoder setScissorRects:srs count:body->rect_count];
+      if (shadow) {
+        shadow->has_scissors = 1;
+        shadow->has_single_scissor = 0;
+        shadow->scissors_ptr = srs;
+        shadow->scissor_count = body->rect_count;
+      }
       break;
     }
     case WMTRenderCommandSetPSO: {
       struct wmtcmd_render_setpso *body = (struct wmtcmd_render_setpso *)next;
       [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
+      if (shadow)
+        shadow->pso = (id<MTLRenderPipelineState>)body->pso;
       break;
     }
     case WMTRenderCommandSetDSSO: {
       struct wmtcmd_render_setdsso *body = (struct wmtcmd_render_setdsso *)next;
       [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->dsso];
       [encoder setStencilReferenceValue:body->stencil_ref];
+      if (shadow) {
+        shadow->has_dss = 1;
+        shadow->dss = (id<MTLDepthStencilState>)body->dsso;
+        shadow->has_stencil_ref = 1;
+        shadow->stencil_ref = body->stencil_ref;
+      }
       break;
     }
     case WMTRenderCommandSetDepthStencilState: {
       struct wmtcmd_render_setdepthstencilstate *body = (struct wmtcmd_render_setdepthstencilstate *)next;
       [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->depth_stencil_state];
+      if (shadow) {
+        shadow->has_dss = 1;
+        shadow->dss = (id<MTLDepthStencilState>)body->depth_stencil_state;
+      }
       break;
     }
     case WMTRenderCommandSetBlendFactorAndStencilRef: {
       struct wmtcmd_render_setblendcolor *body = (struct wmtcmd_render_setblendcolor *)next;
       [encoder setBlendColorRed:body->red green:body->green blue:body->blue alpha:body->alpha];
       [encoder setStencilReferenceValue:body->stencil_ref];
+      if (shadow) {
+        shadow->has_blend = 1;
+        shadow->blend_r = body->red;
+        shadow->blend_g = body->green;
+        shadow->blend_b = body->blue;
+        shadow->blend_a = body->alpha;
+        shadow->has_stencil_ref = 1;
+        shadow->stencil_ref = body->stencil_ref;
+      }
       break;
     }
     case WMTRenderCommandSetBlendFactor: {
       struct wmtcmd_render_setblendcolor *body = (struct wmtcmd_render_setblendcolor *)next;
       [encoder setBlendColorRed:body->red green:body->green blue:body->blue alpha:body->alpha];
+      if (shadow) {
+        shadow->has_blend = 1;
+        shadow->blend_r = body->red;
+        shadow->blend_g = body->green;
+        shadow->blend_b = body->blue;
+        shadow->blend_a = body->alpha;
+      }
       break;
     }
     case WMTRenderCommandSetStencilRef: {
       struct wmtcmd_render_setstencilref *body = (struct wmtcmd_render_setstencilref *)next;
       [encoder setStencilReferenceValue:body->stencil_ref];
+      if (shadow) {
+        shadow->has_stencil_ref = 1;
+        shadow->stencil_ref = body->stencil_ref;
+      }
       break;
     }
     case WMTRenderCommandSetVisibilityMode: {
       struct wmtcmd_render_setvisibilitymode *body = (struct wmtcmd_render_setvisibilitymode *)next;
       [encoder setVisibilityResultMode:(MTLVisibilityResultMode)body->mode offset:body->offset];
+      if (shadow) {
+        shadow->has_vis = 1;
+        shadow->vis_mode = body->mode;
+        shadow->vis_offset = body->offset;
+      }
       break;
     }
     case WMTRenderCommandDraw: {
@@ -1849,6 +2066,11 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
         MTLViewport dst;
       } u = {.src = body->viewport};
       [encoder setViewport:u.dst];
+      if (shadow) {
+        shadow->has_single_viewport = 1;
+        shadow->has_viewports = 0;
+        shadow->single_viewport = u.dst;
+      }
       break;
     }
     case WMTRenderCommandSetScissorRect: {
@@ -1858,6 +2080,11 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
         MTLScissorRect dst;
       } u = {.src = body->scissor_rect};
       [encoder setScissorRect:u.dst];
+      if (shadow) {
+        shadow->has_single_scissor = 1;
+        shadow->has_scissors = 0;
+        shadow->single_scissor = u.dst;
+      }
       break;
     }
     case WMTRenderCommandDispatchThreadsPerTile: {
@@ -1873,6 +2100,152 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     }
     next = WMT_HOSTPTR(next->next.ptr);
+  }
+}
+
+static NTSTATUS
+_MTLRenderCommandEncoder_encodeCommands(void *obj) {
+  struct unixcall_generic_obj_cmd_noret *params = obj;
+  id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)params->encoder;
+  encode_render_commands_ex(nil, NULL, &encoder, WMT_HOSTPTR(params->cmd_head.ptr), NULL, 0);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLCommandBuffer_encodeBatch(void *obj) {
+  struct unixcall_cmdbuf_encode_batch *params = obj;
+  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->cmdbuf;
+  const struct WMTBatchPassDesc *passes = WMT_HOSTPTR(params->passes.ptr);
+  uint32_t count = params->pass_count;
+  if (!cmdbuf || !passes || count == 0)
+    return STATUS_SUCCESS;
+
+  @autoreleasepool {
+    for (uint32_t i = 0; i < count; i++) {
+      const struct WMTBatchPassDesc *p = &passes[i];
+      const obj_handle_t *w_pre = WMT_HOSTPTR(p->wait_fences_pre.ptr);
+      const obj_handle_t *w_frag = WMT_HOSTPTR(p->wait_fences_frag.ptr);
+      const obj_handle_t *u_pre = WMT_HOSTPTR(p->update_fences_pre.ptr);
+      const obj_handle_t *u_frag = WMT_HOSTPTR(p->update_fences_frag.ptr);
+      const struct wmtcmd_base *cmd_head = WMT_HOSTPTR(p->cmd_head.ptr);
+      const char *label = WMT_HOSTPTR(p->label.ptr);
+
+      switch ((enum WMTBatchPassType)p->type) {
+      case WMTBatchPassRender: {
+        const struct WMTRenderPassInfo *rinfo = WMT_HOSTPTR(p->render_pass_info.ptr);
+        if (!rinfo)
+          break;
+        uint32_t splits = count_render_splits(cmd_head);
+        MTLRenderPassDescriptor *desc = build_render_pass_descriptor(rinfo, 0, splits > 0 ? 1 : 0);
+        id<MTLRenderCommandEncoder> encoder = [cmdbuf renderCommandEncoderWithDescriptor:desc];
+        [desc release];
+        if (label)
+          encoder.label = [NSString stringWithUTF8String:label];
+        for (uint32_t f = 0; f < p->wait_fences_pre_count; f++)
+          [encoder waitForFence:(id<MTLFence>)w_pre[f]
+                   beforeStages:(MTLRenderStageVertex | MTLRenderStageObject | MTLRenderStageMesh)];
+        for (uint32_t f = 0; f < p->wait_fences_frag_count; f++)
+          [encoder waitForFence:(id<MTLFence>)w_frag[f] beforeStages:MTLRenderStageFragment];
+
+        struct mtl_render_state_shadow shadow;
+        memset(&shadow, 0, sizeof(shadow));
+        id<MTLBuffer> argbuf = (id<MTLBuffer>)p->argbuf;
+        if (argbuf) {
+          [encoder setVertexBuffer:argbuf offset:0 atIndex:SM50_BINDING_INDEX_VERTEX_BUFFER];
+          [encoder setVertexBuffer:argbuf offset:0 atIndex:SM50_BINDING_INDEX_CONSTANT_BUFFER];
+          [encoder setVertexBuffer:argbuf offset:0 atIndex:SM50_BINDING_INDEX_ARGUMENT_TABLE];
+          shadow.vbuf_mask |= (1u << SM50_BINDING_INDEX_VERTEX_BUFFER) |
+                              (1u << SM50_BINDING_INDEX_CONSTANT_BUFFER) |
+                              (1u << SM50_BINDING_INDEX_ARGUMENT_TABLE);
+          shadow.vbuf[SM50_BINDING_INDEX_VERTEX_BUFFER] = argbuf;
+          shadow.vbuf[SM50_BINDING_INDEX_CONSTANT_BUFFER] = argbuf;
+          shadow.vbuf[SM50_BINDING_INDEX_ARGUMENT_TABLE] = argbuf;
+          if (p->flags & WMTBatchFlagHasSO) {
+            [encoder setVertexBuffer:argbuf offset:0 atIndex:SM50_BINDING_INDEX_STREAM_OUTPUT0];
+            shadow.vbuf_mask |= (1u << SM50_BINDING_INDEX_STREAM_OUTPUT0);
+            shadow.vbuf[SM50_BINDING_INDEX_STREAM_OUTPUT0] = argbuf;
+          }
+          [encoder setFragmentBuffer:argbuf offset:0 atIndex:SM50_BINDING_INDEX_CONSTANT_BUFFER];
+          [encoder setFragmentBuffer:argbuf offset:0 atIndex:SM50_BINDING_INDEX_ARGUMENT_TABLE];
+          shadow.fbuf_mask |= (1u << SM50_BINDING_INDEX_CONSTANT_BUFFER) |
+                              (1u << SM50_BINDING_INDEX_ARGUMENT_TABLE);
+          shadow.fbuf[SM50_BINDING_INDEX_CONSTANT_BUFFER] = argbuf;
+          shadow.fbuf[SM50_BINDING_INDEX_ARGUMENT_TABLE] = argbuf;
+          if (p->flags & (WMTBatchFlagHasGeom | WMTBatchFlagHasTess)) {
+            [encoder setObjectBuffer:argbuf offset:0 atIndex:SM50_BINDING_INDEX_VERTEX_BUFFER];
+            [encoder setObjectBuffer:argbuf offset:0 atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
+            [encoder setObjectBuffer:argbuf offset:0 atIndex:SM50_BINDING_INDEX_CONSTANT_BUFFER];
+            [encoder setObjectBuffer:argbuf offset:0 atIndex:SM50_BINDING_INDEX_ARGUMENT_TABLE];
+            shadow.obuf_mask |= (1u << SM50_BINDING_INDEX_VERTEX_BUFFER) |
+                                (1u << SM50_BINDING_INDEX_DRAW_ARGUMENTS) |
+                                (1u << SM50_BINDING_INDEX_CONSTANT_BUFFER) |
+                                (1u << SM50_BINDING_INDEX_ARGUMENT_TABLE);
+            shadow.obuf[SM50_BINDING_INDEX_VERTEX_BUFFER] = argbuf;
+            shadow.obuf[SM50_BINDING_INDEX_DRAW_ARGUMENTS] = argbuf;
+            shadow.obuf[SM50_BINDING_INDEX_CONSTANT_BUFFER] = argbuf;
+            shadow.obuf[SM50_BINDING_INDEX_ARGUMENT_TABLE] = argbuf;
+            if (p->flags & WMTBatchFlagHasTess) {
+              [encoder setObjectBuffer:argbuf offset:0 atIndex:SM50_BINDING_INDEX_CONSTANT_BUFFER2];
+              [encoder setObjectBuffer:argbuf offset:0 atIndex:SM50_BINDING_INDEX_ARGUMENT_TABLE2];
+              shadow.obuf_mask |= (1u << SM50_BINDING_INDEX_CONSTANT_BUFFER2) |
+                                  (1u << SM50_BINDING_INDEX_ARGUMENT_TABLE2);
+              shadow.obuf[SM50_BINDING_INDEX_CONSTANT_BUFFER2] = argbuf;
+              shadow.obuf[SM50_BINDING_INDEX_ARGUMENT_TABLE2] = argbuf;
+            }
+            [encoder setMeshBuffer:argbuf offset:0 atIndex:SM50_BINDING_INDEX_CONSTANT_BUFFER];
+            [encoder setMeshBuffer:argbuf offset:0 atIndex:SM50_BINDING_INDEX_ARGUMENT_TABLE];
+            shadow.mbuf_mask |= (1u << SM50_BINDING_INDEX_CONSTANT_BUFFER) |
+                                (1u << SM50_BINDING_INDEX_ARGUMENT_TABLE);
+            shadow.mbuf[SM50_BINDING_INDEX_CONSTANT_BUFFER] = argbuf;
+            shadow.mbuf[SM50_BINDING_INDEX_ARGUMENT_TABLE] = argbuf;
+          }
+        }
+        if (cmd_head)
+          encode_render_commands_ex(cmdbuf, rinfo, &encoder, cmd_head, &shadow, splits);
+        for (uint32_t f = 0; f < p->update_fences_frag_count; f++)
+          [encoder updateFence:(id<MTLFence>)u_frag[f] afterStages:MTLRenderStageFragment];
+        for (uint32_t f = 0; f < p->update_fences_pre_count; f++)
+          [encoder updateFence:(id<MTLFence>)u_pre[f]
+                   afterStages:(MTLRenderStageVertex | MTLRenderStageObject | MTLRenderStageMesh)];
+        [encoder endEncoding];
+        break;
+      }
+      case WMTBatchPassCompute: {
+        MTLDispatchType dtype =
+            (p->flags & WMTBatchFlagComputeConcurrent) ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
+        id<MTLComputeCommandEncoder> encoder = [cmdbuf computeCommandEncoderWithDispatchType:dtype];
+        for (uint32_t f = 0; f < p->wait_fences_pre_count; f++)
+          [encoder waitForFence:(id<MTLFence>)w_pre[f]];
+        if (p->argbuf) {
+          [encoder setBuffer:(id<MTLBuffer>)p->argbuf offset:0 atIndex:SM50_BINDING_INDEX_CONSTANT_BUFFER];
+          [encoder setBuffer:(id<MTLBuffer>)p->argbuf offset:0 atIndex:SM50_BINDING_INDEX_ARGUMENT_TABLE];
+        }
+        if (cmd_head)
+          encode_compute_commands(encoder, cmd_head);
+        for (uint32_t f = 0; f < p->update_fences_pre_count; f++)
+          [encoder updateFence:(id<MTLFence>)u_pre[f]];
+        [encoder endEncoding];
+        break;
+      }
+      case WMTBatchPassBlit: {
+        id<MTLBlitCommandEncoder> encoder = [cmdbuf blitCommandEncoder];
+        for (uint32_t f = 0; f < p->wait_fences_pre_count; f++)
+          [encoder waitForFence:(id<MTLFence>)w_pre[f]];
+        if (cmd_head)
+          encode_blit_commands(encoder, cmd_head);
+        for (uint32_t f = 0; f < p->update_fences_pre_count; f++)
+          [encoder updateFence:(id<MTLFence>)u_pre[f]];
+        [encoder endEncoding];
+        break;
+      }
+      case WMTBatchPassSignalEvent:
+        [cmdbuf encodeSignalEvent:(id<MTLEvent>)p->event value:p->event_value];
+        break;
+      case WMTBatchPassWaitEvent:
+        [cmdbuf encodeWaitForEvent:(id<MTLEvent>)p->event value:p->event_value];
+        break;
+      }
+    }
   }
   return STATUS_SUCCESS;
 }
@@ -2231,6 +2604,92 @@ _MTLCommandBuffer_addCompletionMonitor(void *obj) {
     pthread_mutex_unlock(&mon->lock);
     malt_completion_monitor_release(mon);
   }];
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLResidencySet_create(void *obj) {
+  struct unixcall_residencyset_create *params = obj;
+  params->ret = 0;
+  if (@available(macOS 15.0, *)) {
+    id<MTLDevice> device = (id<MTLDevice>)params->device;
+    id<MTLCommandQueue> queue = (id<MTLCommandQueue>)params->queue;
+    if (!device || !queue)
+      return STATUS_SUCCESS;
+    MTLResidencySetDescriptor *desc = [[MTLResidencySetDescriptor alloc] init];
+    desc.label = @"MaltDXMTResidencySet";
+    if (params->initial_capacity > 0)
+      desc.initialCapacity = params->initial_capacity;
+    NSError *err = nil;
+    id<MTLResidencySet> resSet = [device newResidencySetWithDescriptor:desc error:&err];
+    [desc release];
+    if (!resSet || err) {
+      if (err)
+        fprintf(stderr, "[dxmt-residency] create failed: %s\n", [[err localizedDescription] UTF8String]);
+      if (resSet)
+        [resSet release];
+      return STATUS_SUCCESS;
+    }
+    [resSet requestResidency];
+    [queue addResidencySet:resSet];
+    params->ret = (obj_handle_t)resSet;
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLResidencySet_destroy(void *obj) {
+  struct unixcall_generic_obj_obj_noret *params = obj;
+  if (@available(macOS 15.0, *)) {
+    id<MTLResidencySet> resSet = (id<MTLResidencySet>)params->handle;
+    id<MTLCommandQueue> queue = (id<MTLCommandQueue>)params->arg;
+    if (queue && resSet)
+      [queue removeResidencySet:resSet];
+    if (resSet) {
+      [resSet endResidency];
+      [resSet release];
+    }
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLResidencySet_updateBatch(void *obj) {
+  struct unixcall_residencyset_update_batch *params = obj;
+  if (@available(macOS 15.0, *)) {
+    id<MTLResidencySet> resSet = (id<MTLResidencySet>)params->residency_set;
+    if (!resSet)
+      return STATUS_SUCCESS;
+    const obj_handle_t *add_h = WMT_HOSTPTR(params->add_handles.ptr);
+    const obj_handle_t *rem_h = WMT_HOSTPTR(params->remove_handles.ptr);
+    id<MTLAllocation> stack_buf[128];
+    if (params->add_count > 0 && add_h) {
+      id<MTLAllocation> *arr = params->add_count <= 128 ? stack_buf : malloc(sizeof(id<MTLAllocation>) * params->add_count);
+      uint32_t valid = 0;
+      for (uint32_t i = 0; i < params->add_count; i++) {
+        if (add_h[i])
+          arr[valid++] = (id<MTLAllocation>)add_h[i];
+      }
+      if (valid > 0)
+        [resSet addAllocations:arr count:valid];
+      if (arr != stack_buf)
+        free(arr);
+    }
+    if (params->remove_count > 0 && rem_h) {
+      id<MTLAllocation> *arr = params->remove_count <= 128 ? stack_buf : malloc(sizeof(id<MTLAllocation>) * params->remove_count);
+      uint32_t valid = 0;
+      for (uint32_t i = 0; i < params->remove_count; i++) {
+        if (rem_h[i])
+          arr[valid++] = (id<MTLAllocation>)rem_h[i];
+      }
+      if (valid > 0)
+        [resSet removeAllocations:arr count:valid];
+      if (arr != stack_buf)
+        free(arr);
+    }
+    if (params->do_commit)
+      [resSet commit];
+  }
   return STATUS_SUCCESS;
 }
 
@@ -4556,6 +5015,10 @@ const void *__wine_unix_call_funcs[] = {
     &_WMTCompletionMonitor_destroy,
     &_MTLCommandBuffer_addCompletionMonitor,
     &_WMTCompletionMonitor_wait,
+    &_MTLResidencySet_create,
+    &_MTLResidencySet_destroy,
+    &_MTLResidencySet_updateBatch,
+    &_MTLCommandBuffer_encodeBatch,
 };
 
 #ifndef DXMT_NATIVE
@@ -4712,5 +5175,9 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_WMTCompletionMonitor_destroy,
     &_MTLCommandBuffer_addCompletionMonitor,
     &_WMTCompletionMonitor_wait,
+    &_MTLResidencySet_create,
+    &_MTLResidencySet_destroy,
+    &_MTLResidencySet_updateBatch,
+    &_MTLCommandBuffer_encodeBatch,
 };
 #endif

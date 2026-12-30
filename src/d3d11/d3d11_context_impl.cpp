@@ -1241,8 +1241,11 @@ public:
         // So it's legal?
         UNIMPLEMENTED("update buffer: staging");
       } else if (auto bindable = GetResourceCommon(pDstResource)) {
-        auto [staging_buffer, offset] = AllocateStagingBuffer(copy_len, 16);
-        staging_buffer.updateContents(offset, pSrcData, copy_len);
+        auto [staging_buffer, offset, mapped] = AllocateStagingBufferMapped(copy_len, 16);
+        if (mapped)
+          memcpy(mapped, pSrcData, copy_len);
+        else
+          staging_buffer.updateContents(offset, pSrcData, copy_len);
         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
         EmitOP([staging_buffer, offset, dst = bindable->buffer(), copy_offset, copy_len](ArgumentEncodingContext &enc) {
           auto [dst_buffer, dst_offset] = enc.access(dst, copy_offset, copy_len, ResourceAccess::Write);
@@ -3301,6 +3304,7 @@ public:
   template <typename T> moveonly_list<T> AllocateCommandData(size_t n = 1);
 
   std::tuple<WMT::Buffer, uint64_t> AllocateStagingBuffer(size_t size, size_t alignment);
+  std::tuple<WMT::Buffer, uint64_t, void *> AllocateStagingBufferMapped(size_t size, size_t alignment);
   void UseCopyDestination(Rc<StagingResource> &);
   void UseCopySource(Rc<StagingResource> &);
 
@@ -4239,19 +4243,25 @@ public:
 
     if (auto dst = GetTexture(cmd.pDst)) {
       auto bytes_per_depth_slice = cmd.EffectiveRows * cmd.EffectiveBytesPerRow;
-      auto [staging_buffer, offset] = AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth, 16);
+      auto [staging_buffer, offset, mapped] = AllocateStagingBufferMapped(bytes_per_depth_slice * cmd.DstSize.depth, 16);
       if (cmd.EffectiveBytesPerRow == SrcRowPitch) {
         for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
-          auto dst_offset = offset + depthSlice * bytes_per_depth_slice;
+          auto slice_offset = depthSlice * bytes_per_depth_slice;
           const char *src = ((const char *)pSrcData) + depthSlice * SrcDepthPitch;
-          staging_buffer.updateContents(dst_offset, src, bytes_per_depth_slice);
+          if (mapped)
+            memcpy(ptr_add(mapped, slice_offset), src, bytes_per_depth_slice);
+          else
+            staging_buffer.updateContents(offset + slice_offset, src, bytes_per_depth_slice);
         }
       } else {
         for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
           for (unsigned row = 0; row < cmd.EffectiveRows; row++) {
-            auto dst_offset = offset + row * cmd.EffectiveBytesPerRow + depthSlice * bytes_per_depth_slice;
+            auto rel_offset = row * cmd.EffectiveBytesPerRow + depthSlice * bytes_per_depth_slice;
             const char *src = ((const char *)pSrcData) + row * SrcRowPitch + depthSlice * SrcDepthPitch;
-            staging_buffer.updateContents(dst_offset, src,  cmd.EffectiveBytesPerRow);
+            if (mapped)
+              memcpy(ptr_add(mapped, rel_offset), src, cmd.EffectiveBytesPerRow);
+            else
+              staging_buffer.updateContents(offset + rel_offset, src, cmd.EffectiveBytesPerRow);
           }
         }
       }
@@ -4323,8 +4333,11 @@ public:
   - flush/present
   Return value indicates if a commit happens
   */
+  virtual void OnPassEnded() {}
+
   bool
   InvalidateCurrentPass(bool defer_commit = false) {
+    bool ended_gpu_pass = false;
     switch (cmdbuf_state) {
     case CommandBufferState::Idle:
       break;
@@ -4342,6 +4355,7 @@ public:
         enc.endPass();
       });
       allocated_encoder_argbuf_size_ = nullptr;
+      ended_gpu_pass = true;
       break;
     }
     case CommandBufferState::ComputeEncoderActive:
@@ -4350,6 +4364,7 @@ public:
         enc.endPass();
       });
       allocated_encoder_argbuf_size_ = nullptr;
+      ended_gpu_pass = true;
       break;
     case CommandBufferState::UpdateBlitEncoderActive:
     case CommandBufferState::ReadbackBlitEncoderActive:
@@ -4361,6 +4376,8 @@ public:
     }
 
     cmdbuf_state = CommandBufferState::Idle;
+    if (ended_gpu_pass)
+      OnPassEnded();
     if (promote_flush && !defer_commit) {
       Commit();
       return true;
@@ -5451,7 +5468,14 @@ public:
       context_flag(context_flag),
       cmdlist_pool(pPool),
       staging_allocator({pDevice->GetMTLDevice(), WMTResourceOptionCPUCacheModeWriteCombined |
-                                       WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModeManaged, false
+                                       WMTResourceHazardTrackingModeUntracked |
+#ifndef __i386__
+                                       (pDevice->GetMTLDevice().hasUnifiedMemory() ? WMTResourceStorageModeShared
+                                                                                   : WMTResourceStorageModeManaged),
+#else
+                                       WMTResourceStorageModeManaged,
+#endif
+                                       false
       }),
       cpu_command_allocator({}) {};
 
@@ -5528,6 +5552,12 @@ public:
   AllocateStagingBuffer(size_t size, size_t alignment) {
     auto [block, offset] = staging_allocator.allocate(1, 0, size, alignment);
     return {block.buffer, offset};
+  }
+
+  std::tuple<WMT::Buffer, uint64_t, void *>
+  AllocateStagingBufferMapped(size_t size, size_t alignment) {
+    auto [block, offset] = staging_allocator.allocate(1, 0, size, alignment);
+    return {block.buffer, offset, block.mapped_address ? ptr_add(block.mapped_address, offset) : nullptr};
   }
 
   void *

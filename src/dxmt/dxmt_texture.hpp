@@ -140,6 +140,11 @@ public:
     return obj_;
   }
 
+  WMT::Resource residencyResource() const {
+    return buffer_.handle != NULL_OBJECT_HANDLE ? static_cast<WMT::Resource>(buffer_)
+                                                : static_cast<WMT::Resource>(obj_);
+  }
+
   Flags<TextureAllocationFlag>
   flags() const {
     return flags_;

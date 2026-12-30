@@ -1229,6 +1229,14 @@ enum WMTRenderCommandType : uint16_t {
   WMTRenderCommandSetBlendFactor,
   WMTRenderCommandSetStencilRef,
   WMTRenderCommandSetDepthStencilState,
+  WMTRenderCommandSplitPass,
+};
+
+struct wmtcmd_render_split_pass {
+  enum WMTRenderCommandType type;
+  uint16_t reserved[3];
+  struct WMTMemoryPointer next;
+  obj_handle_t fence;
 };
 
 struct wmtcmd_render_nop {
@@ -2194,6 +2202,51 @@ WINEMETAL_API void WMTCompletionMonitor_destroy(obj_handle_t monitor);
 WINEMETAL_API void MTLCommandBuffer_addCompletionMonitor(obj_handle_t cmdbuf, obj_handle_t monitor, uint64_t seq);
 WINEMETAL_API uint32_t WMTCompletionMonitor_wait(
     obj_handle_t monitor, struct WMTCompletionRecord *records, uint32_t max_records, uint32_t timeout_ms
+);
+
+WINEMETAL_API obj_handle_t MTLResidencySet_create(obj_handle_t device, obj_handle_t queue, uint32_t initial_capacity);
+WINEMETAL_API void MTLResidencySet_destroy(obj_handle_t residency_set, obj_handle_t queue);
+enum WMTBatchPassType : uint32_t {
+  WMTBatchPassRender = 0,
+  WMTBatchPassCompute = 1,
+  WMTBatchPassBlit = 2,
+  WMTBatchPassSignalEvent = 3,
+  WMTBatchPassWaitEvent = 4,
+};
+
+enum WMTBatchPassFlags : uint32_t {
+  WMTBatchFlagHasGeom = 1u << 0,
+  WMTBatchFlagHasTess = 1u << 1,
+  WMTBatchFlagHasSO = 1u << 2,
+  WMTBatchFlagComputeConcurrent = 1u << 3,
+};
+
+struct WMTBatchPassDesc {
+  uint32_t type;
+  uint32_t flags;
+  obj_handle_t argbuf;
+  obj_handle_t event;
+  uint64_t event_value;
+  struct WMTMemoryPointer render_pass_info;
+  struct WMTMemoryPointer cmd_head;
+  struct WMTMemoryPointer wait_fences_pre;
+  uint32_t wait_fences_pre_count;
+  uint32_t wait_fences_frag_count;
+  struct WMTMemoryPointer wait_fences_frag;
+  struct WMTMemoryPointer update_fences_pre;
+  uint32_t update_fences_pre_count;
+  uint32_t update_fences_frag_count;
+  struct WMTMemoryPointer update_fences_frag;
+  struct WMTMemoryPointer label;
+};
+
+WINEMETAL_API void MTLResidencySet_updateBatch(
+    obj_handle_t residency_set, const obj_handle_t *add_handles, uint32_t add_count,
+    const obj_handle_t *remove_handles, uint32_t remove_count, uint32_t do_commit
+);
+
+WINEMETAL_API void MTLCommandBuffer_encodeBatch(
+    obj_handle_t cmdbuf, const struct WMTBatchPassDesc *passes, uint32_t pass_count
 );
 
 #endif

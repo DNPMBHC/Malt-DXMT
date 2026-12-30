@@ -444,6 +444,31 @@ struct unixcall_completion_monitor_wait {
   uint32_t reserved;
 };
 
+struct unixcall_residencyset_create {
+  obj_handle_t device;
+  obj_handle_t queue;
+  uint32_t initial_capacity;
+  uint32_t reserved;
+  obj_handle_t ret;
+};
+
+struct unixcall_residencyset_update_batch {
+  obj_handle_t residency_set;
+  struct WMTMemoryPointer add_handles;
+  uint32_t add_count;
+  uint32_t remove_count;
+  struct WMTMemoryPointer remove_handles;
+  uint32_t do_commit;
+  uint32_t reserved;
+};
+
+struct unixcall_cmdbuf_encode_batch {
+  obj_handle_t cmdbuf;
+  struct WMTMemoryPointer passes;
+  uint32_t pass_count;
+  uint32_t reserved;
+};
+
 #pragma pack(pop)
 
 #endif

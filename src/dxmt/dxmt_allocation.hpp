@@ -37,11 +37,20 @@ public:
     return false;
   }
 
+  uint64_t resident_token() const noexcept {
+    return resident_token_.load(std::memory_order_acquire);
+  }
+
+  void set_resident_token(uint64_t token) noexcept {
+    resident_token_.store(token, std::memory_order_release);
+  }
+
 private:
   virtual void free() = 0;
 
   std::atomic<uint32_t> refcount_ = {0u};
   uint64_t last_retained_seq_id = 0;
+  std::atomic<uint64_t> resident_token_ = {0u};
 };
 
 class AllocationRefTracking {

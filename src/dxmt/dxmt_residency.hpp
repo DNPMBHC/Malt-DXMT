@@ -1,7 +1,12 @@
 #pragma once
-#include "winemetal.h"
-#include <cstdint>
+#include "Metal.hpp"
+#include "dxmt_allocation.hpp"
 #include "ftl.hpp"
+#include "winemetal.h"
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <vector>
 
 namespace dxmt {
 
@@ -76,5 +81,50 @@ GetStagesFromResidencyMask(DXMT_RESOURCE_RESIDENCY mask) {
               ? WMTRenderStageMesh
               : WMTRenderStages(0));
 }
+
+class ResidencySetManager {
+public:
+  ResidencySetManager() = default;
+  ~ResidencySetManager();
+
+  ResidencySetManager(const ResidencySetManager &) = delete;
+  ResidencySetManager &operator=(const ResidencySetManager &) = delete;
+
+  bool init(WMT::Device device, WMT::CommandQueue queue, uint32_t initial_capacity = 1024);
+  void shutdown();
+
+  bool enabled() const noexcept { return token_ != 0 && alive_.load(std::memory_order_acquire); }
+  uint64_t token() const noexcept { return token_; }
+
+  void addStaticResource(WMT::Resource resource);
+  bool ensureResident(Allocation *allocation, WMT::Resource resource);
+  void flush();
+
+  static void scheduleRemove(uint64_t token, WMT::Resource resource);
+
+  uint64_t totalAdds() const noexcept { return total_adds_.load(std::memory_order_relaxed); }
+  uint64_t totalRemoves() const noexcept { return total_removes_.load(std::memory_order_relaxed); }
+  uint64_t totalCommits() const noexcept { return total_commits_.load(std::memory_order_relaxed); }
+  uint64_t bypassedUseResource() const noexcept { return bypassed_use_resource_.load(std::memory_order_relaxed); }
+
+private:
+  void enqueueRemove(WMT::Resource resource);
+
+  obj_handle_t handle_ = NULL_OBJECT_HANDLE;
+  obj_handle_t queue_handle_ = NULL_OBJECT_HANDLE;
+  uint16_t slot_id_ = 0;
+  uint64_t token_ = 0;
+  std::atomic<bool> alive_{false};
+  std::atomic<bool> has_pending_{false};
+  std::mutex mutex_;
+  std::vector<WMT::Reference<WMT::Resource>> pending_add_;
+  std::vector<WMT::Reference<WMT::Resource>> pending_remove_;
+  std::vector<obj_handle_t> add_scratch_;
+  std::vector<obj_handle_t> remove_scratch_;
+  std::atomic<uint64_t> total_adds_{0};
+  std::atomic<uint64_t> total_removes_{0};
+  std::atomic<uint64_t> total_commits_{0};
+  std::atomic<uint64_t> bypassed_use_resource_{0};
+};
 
 } // namespace dxmt

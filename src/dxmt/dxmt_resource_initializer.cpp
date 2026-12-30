@@ -42,7 +42,8 @@ namespace dxmt {
 #define ALLOC_GPU(buffer, size)                                                                                        \
   WMT::Buffer buffer;                                                                                                  \
   size_t buffer##_offset;                                                                                              \
-  if (!(buffer = allocateGpuHeap(size, buffer##_offset))) {                                                            \
+  void *buffer##_mapped = nullptr;                                                                                     \
+  if (!(buffer = allocateGpuHeap(size, buffer##_offset, &buffer##_mapped))) {                                          \
     flushInternal();                                                                                                   \
     continue;                                                                                                          \
   }
@@ -63,7 +64,14 @@ namespace dxmt {
 ResourceInitializer::ResourceInitializer(WMT::Device device) :
     device_(device),
     gpu_command_heap_allocator(StagingBufferBlockAllocator(
-        device, WMTResourceStorageModeManaged | WMTResourceHazardTrackingModeUntracked, false
+        device,
+#ifndef __i386__
+        (device.hasUnifiedMemory() ? WMTResourceStorageModeShared : WMTResourceStorageModeManaged) |
+#else
+        WMTResourceStorageModeManaged |
+#endif
+        WMTResourceHazardTrackingModeUntracked,
+        false
     )) {
   upload_queue_ = device.newCommandQueue(kResourceInitializerChunks);
   upload_queue_event_ = device.newSharedEvent();
@@ -285,13 +293,19 @@ ResourceInitializer::initWithData(
           auto offset = temp_offset + depth * bytes_per_image_needed + row * bytes_per_row_needed;
           auto length = bytes_per_row_valid;
           auto src_data = ptr_add(data, depth * bytes_per_image_increment + row * bytes_per_row_increment);
-          temp.updateContents(offset, src_data, length);
+          if (temp_mapped)
+            memcpy(ptr_add(temp_mapped, offset - temp_offset), src_data, length);
+          else
+            temp.updateContents(offset, src_data, length);
         }
       } else {
         auto offset = temp_offset + depth * bytes_per_image_needed;
         auto length = bytes_per_image_valid;
         auto src_data = ptr_add(data, depth * bytes_per_image_increment);
-        temp.updateContents(offset, src_data, length);
+        if (temp_mapped)
+          memcpy(ptr_add(temp_mapped, offset - temp_offset), src_data, length);
+        else
+          temp.updateContents(offset, src_data, length);
       }
     }
 
@@ -337,17 +351,38 @@ ResourceInitializer::initDepthStencilWithData(
       auto src_data = ptr_add(data, row * row_pitch);
 
       if (is_d24s8) {
-        for (auto x = 0u; x < width_sub; x++) {
-          uint32_t packed = *(const uint32_t *)((const char *)src_data + x * 4);
-          float depth_val = (float)(packed & 0xFFFFFF) / (float)(0xFFFFFF);
-          uint8_t stencil_val = (uint8_t)(packed >> 24);
-          depth_buf.updateContents(depth_buf_offset + row * depth_bytes_per_row + x * 4, &depth_val, 4);
-          stencil_buf.updateContents(stencil_buf_offset + row * stencil_bytes_per_row + x, &stencil_val, 1);
+        if (depth_buf_mapped && stencil_buf_mapped) {
+          float *d_row = reinterpret_cast<float *>(ptr_add(depth_buf_mapped, row * depth_bytes_per_row));
+          uint8_t *s_row = reinterpret_cast<uint8_t *>(ptr_add(stencil_buf_mapped, row * stencil_bytes_per_row));
+          const uint32_t *packed_row = reinterpret_cast<const uint32_t *>(src_data);
+          for (auto x = 0u; x < width_sub; x++) {
+            uint32_t packed = packed_row[x];
+            d_row[x] = (float)(packed & 0xFFFFFF) / (float)(0xFFFFFF);
+            s_row[x] = (uint8_t)(packed >> 24);
+          }
+        } else {
+          for (auto x = 0u; x < width_sub; x++) {
+            uint32_t packed = *(const uint32_t *)((const char *)src_data + x * 4);
+            float depth_val = (float)(packed & 0xFFFFFF) / (float)(0xFFFFFF);
+            uint8_t stencil_val = (uint8_t)(packed >> 24);
+            depth_buf.updateContents(depth_buf_offset + row * depth_bytes_per_row + x * 4, &depth_val, 4);
+            stencil_buf.updateContents(stencil_buf_offset + row * stencil_bytes_per_row + x, &stencil_val, 1);
+          }
         }
       } else {
-        for (auto x = 0u; x < width_sub; x++) {
-          depth_buf.updateContents(depth_buf_offset + row * depth_bytes_per_row + x * 4, (const char *)src_data + x * 8, 4);
-          stencil_buf.updateContents(stencil_buf_offset + row * stencil_bytes_per_row + x, (const uint8_t *)src_data + x * 8 + 4, 1);
+        if (depth_buf_mapped && stencil_buf_mapped) {
+          char *d_row = reinterpret_cast<char *>(ptr_add(depth_buf_mapped, row * depth_bytes_per_row));
+          uint8_t *s_row = reinterpret_cast<uint8_t *>(ptr_add(stencil_buf_mapped, row * stencil_bytes_per_row));
+          const char *src_row = reinterpret_cast<const char *>(src_data);
+          for (auto x = 0u; x < width_sub; x++) {
+            memcpy(d_row + x * 4, src_row + x * 8, 4);
+            s_row[x] = static_cast<uint8_t>(src_row[x * 8 + 4]);
+          }
+        } else {
+          for (auto x = 0u; x < width_sub; x++) {
+            depth_buf.updateContents(depth_buf_offset + row * depth_bytes_per_row + x * 4, (const char *)src_data + x * 8, 4);
+            stencil_buf.updateContents(stencil_buf_offset + row * stencil_bytes_per_row + x, (const uint8_t *)src_data + x * 8 + 4, 1);
+          }
         }
       }
     }
@@ -445,11 +480,13 @@ ResourceInitializer::encode(WMT::CommandBuffer cmdbuf) {
 }
 
 WMT::Buffer
-ResourceInitializer::allocateGpuHeap(size_t size, size_t &offset) {
+ResourceInitializer::allocateGpuHeap(size_t size, size_t &offset, void **mapped_out) {
   auto [block, offset_] = gpu_command_heap_allocator.allocate(
       current_seq_id_, cached_coherent_seq_id, size, kResourceInitializerGpuUploadHeapAlignment
   );
   offset = offset_;
+  if (mapped_out)
+    *mapped_out = block.mapped_address ? ptr_add(block.mapped_address, offset_) : nullptr;
   return block.buffer;
 }
 

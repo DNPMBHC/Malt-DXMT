@@ -72,6 +72,9 @@ BufferAllocation::BufferAllocation(
 
 void
 BufferAllocation::free() {
+  if (uint64_t tok = resident_token()) {
+    ResidencySetManager::scheduleRemove(tok, obj_);
+  }
   if (placed_buffer) {
     wsi::aligned_free(placed_buffer);
     placed_buffer = nullptr;
@@ -178,7 +181,16 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags) {
     options |= WMTResourceStorageModePrivate;
   }
   if (flags.test(BufferAllocationFlag::GpuManaged)) {
+#ifndef __i386__
+    if (device_.hasUnifiedMemory()) {
+      options |= WMTResourceStorageModeShared;
+      flags.set(BufferAllocationFlag::UmaCoherent);
+    } else {
+      options |= WMTResourceStorageModeManaged;
+    }
+#else
     options |= WMTResourceStorageModeManaged;
+#endif
   }
   WMTBufferInfo info;
   info.memory.set(0);
@@ -197,7 +209,16 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t hea
     options |= WMTResourceStorageModePrivate;
   }
   if (flags.test(BufferAllocationFlag::GpuManaged)) {
+#ifndef __i386__
+    if (device_.hasUnifiedMemory()) {
+      options |= WMTResourceStorageModeShared;
+      flags.set(BufferAllocationFlag::UmaCoherent);
+    } else {
+      options |= WMTResourceStorageModeManaged;
+    }
+#else
     options |= WMTResourceStorageModeManaged;
+#endif
   }
   WMTBufferInfo info;
   info.memory.set(0);

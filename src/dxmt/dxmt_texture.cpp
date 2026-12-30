@@ -90,6 +90,9 @@ TextureAllocation::TextureAllocation(
 
 void
 TextureAllocation::free(){
+  if (uint64_t tok = resident_token()) {
+    ResidencySetManager::scheduleRemove(tok, residencyResource());
+  }
 #ifdef __i386__
   wsi::aligned_free(mappedMemory);
 #endif
@@ -189,6 +192,12 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
   }
   info.options = options;
   if (bytes_per_image_) {
+#ifndef __i386__
+    if (flags.test(TextureAllocationFlag::GpuManaged) && device_.hasUnifiedMemory()) {
+      options = (options & ~WMTResourceStorageModeMemoryless) | WMTResourceStorageModeShared;
+    }
+#endif
+    info.options = options;
     WMTBufferInfo buffer_info;
     buffer_info.length = bytes_per_image_;
     buffer_info.options = options;

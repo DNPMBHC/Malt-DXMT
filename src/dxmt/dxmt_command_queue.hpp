@@ -185,6 +185,7 @@ private:
   dxmt::thread finishThread;
   WMT::Device device;
   WMT::Reference<WMT::CommandQueue> commandQueue;
+  ResidencySetManager residency_mgr_;
 
   obj_handle_t shared_event_listener;
   dxmt::thread event_listener_thread;
@@ -214,6 +215,8 @@ public:
   CommandQueue(WMT::Device device);
 
   ~CommandQueue();
+
+  ResidencySetManager &residencySet() noexcept { return residency_mgr_; }
 
   CommandChunk *
   CurrentChunk() {
@@ -302,6 +305,12 @@ public:
   AllocateStagingBuffer(size_t size, size_t alignment) {
     auto [block, offset] = staging_allocator.allocate(ready_for_encode, cpu_coherent.signaledValue(), size, alignment);
     return {block.buffer, offset};
+  }
+
+  std::tuple<WMT::Buffer, uint64_t, void *>
+  AllocateStagingBufferMapped(size_t size, size_t alignment) {
+    auto [block, offset] = staging_allocator.allocate(ready_for_encode, cpu_coherent.signaledValue(), size, alignment);
+    return {block.buffer, offset, block.mapped_address ? ptr_add(block.mapped_address, offset) : nullptr};
   }
 
   std::pair<WMT::Buffer, uint64_t>

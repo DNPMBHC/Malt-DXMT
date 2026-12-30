@@ -19,7 +19,7 @@ constexpr auto kLog2Lane = 6ull;
 constexpr auto kLane = 1 << kLog2Lane;
 constexpr auto kLaneMask = kLane - 1;
 constexpr auto kAllLaneMask = ~0ull >> (64 /* uint64_t */ - kLane);
-constexpr auto kParity = 4; // can also use 3, although power of 2 is nice
+constexpr auto kParity = 8; // 8 * 64 = 512 fence slots (256 concurrent render passes without wrap)
 constexpr auto kParityLane = kParity * kLane;
 
 static_assert(kLog2Lane <= 6);

@@ -720,6 +720,11 @@ public:
   }
 
   void
+  encodeBatch(const struct WMTBatchPassDesc *passes, uint32_t pass_count) {
+    MTLCommandBuffer_encodeBatch(handle, passes, pass_count);
+  }
+
+  void
   encodeSpatialScale(FXSpatialScaler scaler, Texture color, Texture output, Fence fence) {
     MTLCommandBuffer_encodeSpatialScale(handle, scaler, color, output, fence);
   }

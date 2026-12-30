@@ -44,7 +44,12 @@ CommandQueue::CommandQueue(WMT::Device device) :
     event_listener_thread([this]() { SharedEventListener_start(this->shared_event_listener); }),
     staging_allocator({
         device, WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceHazardTrackingModeUntracked |
-                    WMTResourceStorageModeManaged, false
+#ifndef __i386__
+                    (device.hasUnifiedMemory() ? WMTResourceStorageModeShared : WMTResourceStorageModeManaged),
+#else
+                    WMTResourceStorageModeManaged,
+#endif
+        false
     }),
     copy_temp_allocator({device, WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate}),
     argbuf_allocator({
@@ -63,6 +68,9 @@ CommandQueue::CommandQueue(WMT::Device device) :
     chunk.reset();
   };
   event = device.newSharedEvent();
+  if (residency_mgr_.init(device, commandQueue, 1024)) {
+    argument_encoding_ctx.attachResidencySet(&residency_mgr_);
+  }
 
   int max_lat_opt = Config::getInstance().getOption<int>("dxmt.maxFrameLatency", 0);
   if (max_lat_opt >= 1 && max_lat_opt <= 8) {
@@ -88,6 +96,7 @@ CommandQueue::~CommandQueue() {
   encodeThread.join();
   ready_for_commit.notify_one();
   finishThread.join();
+  residency_mgr_.shutdown();
   if (completion_monitor_) {
     WMTCompletionMonitor_destroy(completion_monitor_);
     completion_monitor_ = NULL_OBJECT_HANDLE;
@@ -174,6 +183,7 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
   if (completion_monitor_) {
     cmdbuf.addCompletionMonitor(completion_monitor_, seq);
   }
+  residency_mgr_.flush();
   cmdbuf.commit();
 
   ready_for_commit.fetch_add(1, std::memory_order_release);
@@ -207,7 +217,23 @@ CommandQueue::WaitForFinishThread() {
   uint64_t retire_seq = 1;
   std::array<uint64_t, kCommandChunkCount> completed_seq = {};
   std::array<uint32_t, kCommandChunkCount> completed_status = {};
+  std::array<uint64_t, kCommandChunkCount> completed_gpu_dur_ns = {};
+  std::array<uint64_t, kCommandChunkCount> completed_gpu_end_ns = {};
+  uint64_t acc_gpu_frame_id = ~0ull;
+  uint64_t acc_gpu_dur_ns = 0;
+  uint64_t acc_gpu_end_ns = 0;
   std::array<WMTCompletionRecord, 16> batch = {};
+
+  auto publish_frame_gpu = [&](uint64_t dur, uint64_t end_ns) {
+    if (dur == 0)
+      return;
+    last_gpu_duration_ns_.store(dur, std::memory_order_relaxed);
+    if (end_ns > 0)
+      last_gpu_end_ns_.store(end_ns, std::memory_order_relaxed);
+    uint64_t prev = ewma_gpu_duration_ns_.load(std::memory_order_relaxed);
+    uint64_t next = prev == 0 ? dur : (prev * 7 + dur) / 8;
+    ewma_gpu_duration_ns_.store(next, std::memory_order_relaxed);
+  };
 
   auto complete_chunk_immediate = [](CommandChunk &chunk, uint32_t status) {
     if (status == WMTCommandBufferStatusError) {
@@ -230,14 +256,35 @@ CommandQueue::WaitForFinishThread() {
 
   auto retire_in_order = [&]() {
     while (completed_seq[retire_seq % kCommandChunkCount] == retire_seq) {
-      auto &chunk = chunks[retire_seq % kCommandChunkCount];
+      size_t slot = retire_seq % kCommandChunkCount;
+      auto &chunk = chunks[slot];
+      if (completed_gpu_dur_ns[slot] > 0) {
+        if (acc_gpu_frame_id != ~0ull && chunk.frame_ != acc_gpu_frame_id) {
+          publish_frame_gpu(acc_gpu_dur_ns, acc_gpu_end_ns);
+          acc_gpu_dur_ns = 0;
+          acc_gpu_end_ns = 0;
+        }
+        acc_gpu_frame_id = chunk.frame_;
+        acc_gpu_dur_ns += completed_gpu_dur_ns[slot];
+        if (completed_gpu_end_ns[slot] > acc_gpu_end_ns)
+          acc_gpu_end_ns = completed_gpu_end_ns[slot];
+        completed_gpu_dur_ns[slot] = 0;
+        completed_gpu_end_ns[slot] = 0;
+      }
       if (chunk.attached_cmdbuf && chunk.attached_cmdbuf.logs()) {
         for (auto &log : chunk.attached_cmdbuf.logs().elements()) {
           ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
         }
       }
-      if (chunk.signal_frame_latency_fence_ != ~0ull)
+      if (chunk.signal_frame_latency_fence_ != ~0ull) {
+        if (acc_gpu_frame_id == chunk.frame_ && acc_gpu_dur_ns > 0) {
+          publish_frame_gpu(acc_gpu_dur_ns, acc_gpu_end_ns);
+          acc_gpu_dur_ns = 0;
+          acc_gpu_end_ns = 0;
+          acc_gpu_frame_id = ~0ull;
+        }
         frame_latency_fence_.signal(chunk.signal_frame_latency_fence_);
+      }
 
       chunk.reset();
       cpu_coherent.signal(retire_seq);
@@ -263,18 +310,18 @@ CommandQueue::WaitForFinishThread() {
         const auto &rec = batch[i];
         if (rec.seq < retire_seq)
           continue;
+        size_t slot = rec.seq % kCommandChunkCount;
         if (rec.gpu_end_ns > rec.gpu_start_ns) {
-          uint64_t dur = rec.gpu_end_ns - rec.gpu_start_ns;
-          last_gpu_duration_ns_.store(dur, std::memory_order_relaxed);
-          last_gpu_end_ns_.store(rec.gpu_end_ns, std::memory_order_relaxed);
-          uint64_t prev = ewma_gpu_duration_ns_.load(std::memory_order_relaxed);
-          uint64_t next = prev == 0 ? dur : (prev * 7 + dur) / 8;
-          ewma_gpu_duration_ns_.store(next, std::memory_order_relaxed);
+          completed_gpu_dur_ns[slot] = rec.gpu_end_ns - rec.gpu_start_ns;
+          completed_gpu_end_ns[slot] = rec.gpu_end_ns;
+        } else {
+          completed_gpu_dur_ns[slot] = 0;
+          completed_gpu_end_ns[slot] = 0;
         }
-        auto &chunk = chunks[rec.seq % kCommandChunkCount];
+        auto &chunk = chunks[slot];
         complete_chunk_immediate(chunk, rec.status);
-        completed_seq[rec.seq % kCommandChunkCount] = rec.seq;
-        completed_status[rec.seq % kCommandChunkCount] = rec.status;
+        completed_seq[slot] = rec.seq;
+        completed_status[slot] = rec.status;
       }
       retire_in_order();
       (void)completed_status;

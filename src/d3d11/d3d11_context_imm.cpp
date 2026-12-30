@@ -7,6 +7,7 @@
 #include "d3d11_context_impl.cpp"
 #include "dxmt_context.hpp"
 #include "dxmt_staging.hpp"
+#include "util_env.hpp"
 
 namespace dxmt {
 struct ContextInternalState {
@@ -54,6 +55,12 @@ ImmediateContextBase::AllocateStagingBuffer(size_t size, size_t alignment) {
 }
 
 template <>
+std::tuple<WMT::Buffer, uint64_t, void *>
+ImmediateContextBase::AllocateStagingBufferMapped(size_t size, size_t alignment) {
+  return ctx_state.cmd_queue.AllocateStagingBufferMapped(size, alignment);
+}
+
+template <>
 void
 ImmediateContextBase::UseCopyDestination(Rc<StagingResource> &staging) {
   staging->useCopyDestination(ctx_state.cmd_queue.CurrentSeqId());
@@ -79,6 +86,12 @@ public:
       ctx_state({cmd_queue}),
       d3dmt_(this, mutex) {
         ignore_map_flag_no_wait_ = Config::getInstance().getOption<bool>("d3d11.ignoreMapFlagNoWait", false);
+        auto kick_env = env::getEnvVar("DXMT_MIDFRAME_KICK");
+        if (!kick_env.empty()) {
+          long v = std::strtol(kick_env.c_str(), nullptr, 10);
+          if (v >= 0 && v <= 512)
+            midframe_kick_passes_ = static_cast<uint32_t>(v);
+        }
       }
 
   HRESULT
@@ -337,10 +350,12 @@ public:
       break;
     case D3D11_QUERY_OCCLUSION:
     case D3D11_QUERY_OCCLUSION_PREDICATE: {
-      if (auto query = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->Begin())
+      if (auto query = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->Begin()) {
+        active_visibility_queries_++;
         EmitST([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
           enc.beginVisibilityResultQuery(std::move(query));
         });
+      }
       break;
     }
     case D3D11_QUERY_PIPELINE_STATISTICS: {
@@ -393,10 +408,13 @@ public:
     }
     case D3D11_QUERY_OCCLUSION:
     case D3D11_QUERY_OCCLUSION_PREDICATE: {
-      if (auto query = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->End())
+      if (auto query = static_cast<MTLD3D11OcclusionQuery *>(pAsync)->End()) {
+        if (active_visibility_queries_ > 0)
+          active_visibility_queries_--;
         EmitST([query = Rc(query)](ArgumentEncodingContext &enc) mutable {
           enc.endVisibilityResultQuery(std::move(query));
         });
+      }
       promote_flush = true;
       break;
     }
@@ -601,8 +619,17 @@ public:
   };
 
   void
+  OnPassEnded() override {
+    if (midframe_kick_passes_ && active_visibility_queries_ == 0 &&
+        ++passes_since_commit_ >= midframe_kick_passes_) {
+      promote_flush = true;
+    }
+  }
+
+  void
   Commit() override {
     promote_flush = false;
+    passes_since_commit_ = 0;
     D3D11_ASSERT(cmdbuf_state == CommandBufferState::Idle);
     ctx_state.cmd_queue.CommitCurrentChunk();
     ctx_state.has_dirty_op_since_last_event = false;
@@ -707,6 +734,9 @@ private:
   std::atomic<uint32_t> refcount = 0;
   D3D11Multithread d3dmt_;
   bool ignore_map_flag_no_wait_;
+  uint32_t midframe_kick_passes_ = 64;
+  uint32_t passes_since_commit_ = 0;
+  uint32_t active_visibility_queries_ = 0;
   Com<MTLD3D11DeviceContextState, false> state_object_;
 };
 

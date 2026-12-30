@@ -550,6 +550,13 @@ public:
 
   void retainAllocation(Allocation* allocation);
 
+  void attachResidencySet(ResidencySetManager *mgr) {
+    residency_mgr_.store(mgr, std::memory_order_release);
+    if (mgr && mgr->enabled() && dummy_cbuffer_) {
+      mgr->addStaticResource(dummy_cbuffer_);
+    }
+  }
+
   template <PipelineStage stage, PipelineKind kind>
   void
   makeResident(WMT::Resource resource, DXMT_RESOURCE_RESIDENCY requested) {
@@ -570,6 +577,9 @@ public:
   void
   makeResident(Counter *counter) {
     auto allocation = getCounterAllocation(counter)->buffer();
+    if (auto *mgr = residency_mgr_.load(std::memory_order_acquire);
+        mgr && mgr->ensureResident(allocation, allocation->buffer()))
+      return;
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, true, true);
     if (CheckResourceResidency(allocation->residencyState, encoder_id, requested)) {
@@ -580,6 +590,9 @@ public:
   void
   makeResident(Buffer *buffer, bool read = true, bool write = false) {
     auto allocation = buffer->current();
+    if (auto *mgr = residency_mgr_.load(std::memory_order_acquire);
+        mgr && mgr->ensureResident(allocation, allocation->buffer()))
+      return;
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
     if (CheckResourceResidency(allocation->residencyState, encoder_id, requested)) {
@@ -590,6 +603,9 @@ public:
   void
   makeResident(Buffer *buffer, uint64_t viewId, bool read = true, bool write = false) {
     auto allocation = buffer->current();
+    if (auto *mgr = residency_mgr_.load(std::memory_order_acquire);
+        mgr && mgr->ensureResident(allocation, allocation->buffer()))
+      return;
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
     if (CheckResourceResidency(buffer->residency(viewId, allocation), encoder_id, requested)) {
@@ -600,6 +616,9 @@ public:
   void
   makeResident(Texture *texture, uint64_t viewId, bool read = true, bool write = false) {
     auto allocation = texture->current();
+    if (auto *mgr = residency_mgr_.load(std::memory_order_acquire);
+        mgr && mgr->ensureResident(allocation, allocation->residencyResource()))
+      return;
     uint64_t encoder_id = currentEncoder()->id;
     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
     auto &view = texture->view(viewId, allocation);
@@ -907,9 +926,17 @@ private:
   EncoderData *encoder_last = &encoder_head;
   EncoderData *encoder_current = nullptr;
   unsigned encoder_count_ = 0;
+  std::atomic<ResidencySetManager *> residency_mgr_{nullptr};
   
   uint64_t encoder_id_ = kParityLane; // actually important to not start from 0
   std::array<WMT::Reference<WMT::Fence>, kParityLane> fence_pool_;
+  std::array<WMT::Reference<WMT::Fence>, 4> split_fences_;
+  uint32_t split_fence_cursor_ = 0;
+  uint64_t split_barrier_count_ = 0;
+  uint64_t batch_encode_calls_ = 0;
+  uint64_t batch_encode_passes_ = 0;
+  bool batch_encode_enabled_ = true;
+  bool trace_enabled_ = false;
   FenceLocalityCheck fence_locality_;
 
   uint64_t seq_id_;

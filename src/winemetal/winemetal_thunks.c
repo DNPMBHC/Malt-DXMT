@@ -1383,3 +1383,51 @@ WMTCompletionMonitor_wait(
   UNIX_CALL(151, &params);
   return params.ret_count;
 }
+
+WINEMETAL_API obj_handle_t
+MTLResidencySet_create(obj_handle_t device, obj_handle_t queue, uint32_t initial_capacity) {
+  struct unixcall_residencyset_create params;
+  params.device = device;
+  params.queue = queue;
+  params.initial_capacity = initial_capacity;
+  params.reserved = 0;
+  params.ret = 0;
+  UNIX_CALL(152, &params);
+  return params.ret;
+}
+
+WINEMETAL_API void
+MTLResidencySet_destroy(obj_handle_t residency_set, obj_handle_t queue) {
+  struct unixcall_generic_obj_obj_noret params;
+  params.handle = residency_set;
+  params.arg = queue;
+  UNIX_CALL(153, &params);
+}
+
+WINEMETAL_API void
+MTLResidencySet_updateBatch(
+    obj_handle_t residency_set, const obj_handle_t *add_handles, uint32_t add_count,
+    const obj_handle_t *remove_handles, uint32_t remove_count, uint32_t do_commit
+) {
+  struct unixcall_residencyset_update_batch params;
+  params.residency_set = residency_set;
+  WMT_MEMPTR_SET(params.add_handles, (void *)add_handles);
+  params.add_count = add_count;
+  params.remove_count = remove_count;
+  WMT_MEMPTR_SET(params.remove_handles, (void *)remove_handles);
+  params.do_commit = do_commit;
+  params.reserved = 0;
+  UNIX_CALL(154, &params);
+}
+
+WINEMETAL_API void
+MTLCommandBuffer_encodeBatch(
+    obj_handle_t cmdbuf, const struct WMTBatchPassDesc *passes, uint32_t pass_count
+) {
+  struct unixcall_cmdbuf_encode_batch params;
+  params.cmdbuf = cmdbuf;
+  WMT_MEMPTR_SET(params.passes, (void *)passes);
+  params.pass_count = pass_count;
+  params.reserved = 0;
+  UNIX_CALL(155, &params);
+}

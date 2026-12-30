@@ -56,6 +56,12 @@ DeferredContextBase::AllocateStagingBuffer(size_t size, size_t alignment) {
 }
 
 template <>
+std::tuple<WMT::Buffer, uint64_t, void *>
+DeferredContextBase::AllocateStagingBufferMapped(size_t size, size_t alignment) {
+  return ctx_state.current_cmdlist->AllocateStagingBufferMapped(size, alignment);
+}
+
+template <>
 void DeferredContextBase::UseCopyDestination(Rc<StagingResource> &staging) {
   ctx_state.current_cmdlist->written_staging_resources.push_back(staging);
 }

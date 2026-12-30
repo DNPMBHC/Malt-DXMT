@@ -261,6 +261,10 @@ constexpr auto WEAK_FENCE_MASK = WeakFenceMaskLTO();
 
 FenceSet
 FenceLocalityCheck::collectAndSimplifyWaits(FenceSet strong_fences, EncoderId id, bool implicit_pre_raster_wait) {
+  if (strong_fences.empty() && !implicit_pre_raster_wait) {
+    summary_[id % kParityLane] = {};
+    return {};
+  }
   if (implicit_pre_raster_wait)
     strong_fences.set(id - 1);
 

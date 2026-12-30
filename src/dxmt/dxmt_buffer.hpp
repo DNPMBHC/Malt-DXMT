@@ -41,6 +41,7 @@ enum class BufferAllocationFlag : uint32_t {
   SuballocateFromOnePage = 5,
   CpuPlaced = 6,
   AllocatedOnHeap = 7,
+  UmaCoherent = 8,
 };
 
 struct BufferViewKey {
@@ -136,7 +137,8 @@ public:
 
   void
   updateContents(uint64_t offset, const void *data, uint64_t length, uint32_t suballocation = 0) noexcept {
-    if (likely(mappedMemory_ != nullptr && !flags_.test(BufferAllocationFlag::GpuManaged))) {
+    if (likely(mappedMemory_ != nullptr &&
+               (!flags_.test(BufferAllocationFlag::GpuManaged) || flags_.test(BufferAllocationFlag::UmaCoherent)))) {
       memcpy(reinterpret_cast<char *>(mappedMemory_) + suballocation * suballocation_size_ + offset, data, length);
       return;
     }
