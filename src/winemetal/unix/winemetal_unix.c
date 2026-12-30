@@ -161,7 +161,8 @@ fw_dxmt_archive_prune(bool startup) {
         [fm removeItemAtPath:full error:nil];
         continue;
       }
-      if (!fw_dxmt_archive.max_bytes || ![name hasSuffix:@".mtlarchive"])
+      if (!fw_dxmt_archive.max_bytes ||
+          (![name hasSuffix:@".mtlarchive"] && ![name hasSuffix:@".mtl4archive"]))
         continue;
       NSDictionary *attrs = [fm attributesOfItemAtPath:full error:NULL];
       if (![attrs[NSFileType] isEqualToString:NSFileTypeRegular])
@@ -367,6 +368,420 @@ fw_dxmt_archive_ensure_init(id<MTLDevice> device) {
   fw_dxmt_archive.initialized = true;
   pthread_mutex_unlock(&fw_dxmt_init_lock);
 }
+
+/* Phase 4a: Metal 4 compiler + unspecialized base PSO + specialization + MTL4Archive.
+ * Controlled via DXMT_M4_COMPILER=1 (enabled) or DXMT_M4_COMPILER=trace (enabled + stats).
+ * Zero PE/unixcall ABI changes: function (library, name, constants) metadata is attached
+ * to id<MTLFunction> via objc_setAssociatedObject strictly when opted in. */
+#if defined(MAC_OS_VERSION_26_0)
+@interface WMT4FuncMeta : NSObject
+@property (nonatomic, retain) id<MTLLibrary> library;
+@property (nonatomic, copy) NSString *name;
+@property (nonatomic, copy) MTLFunctionConstantValues *constants;
+@end
+
+@implementation WMT4FuncMeta
+- (void)dealloc {
+  [_library release];
+  [_name release];
+  [_constants release];
+  [super dealloc];
+}
+@end
+
+@interface WMT4BasePSOEntry : NSObject
+@property (nonatomic, retain) id<MTLFunction> vsFunc;
+@property (nonatomic, retain) id<MTLFunction> fsFunc;
+@property (nonatomic, retain) id<MTLRenderPipelineState> basePSO;
+@end
+
+@implementation WMT4BasePSOEntry
+- (void)dealloc {
+  [_vsFunc release];
+  [_fsFunc release];
+  [_basePSO release];
+  [super dealloc];
+}
+@end
+
+static char g_wmt4_fn_meta_key;
+static int g_wmt4_comp_mode = -1; /* -1=uninit, 0=off, 1=on, 2=trace */
+
+static inline int
+wmt4_compiler_mode(void) {
+  int m = __atomic_load_n(&g_wmt4_comp_mode, __ATOMIC_RELAXED);
+  if (__builtin_expect(m >= 0, 1))
+    return m;
+  const char *env = getenv("DXMT_M4_COMPILER");
+  if (env && strcmp(env, "trace") == 0)
+    m = 2;
+  else if (env && strcmp(env, "1") == 0)
+    m = 1;
+  else
+    m = 0;
+  __atomic_store_n(&g_wmt4_comp_mode, m, __ATOMIC_RELAXED);
+  return m;
+}
+
+static void
+wmt4_fn_meta_attach(id<MTLFunction> fn, id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *constants) {
+  if (!fn || !lib || !name || wmt4_compiler_mode() == 0)
+    return;
+  WMT4FuncMeta *meta = [[WMT4FuncMeta alloc] init];
+  meta.library = lib;
+  meta.name = name;
+  meta.constants = constants;
+  objc_setAssociatedObject(fn, &g_wmt4_fn_meta_key, meta, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  [meta release];
+}
+
+API_AVAILABLE(macos(26.0))
+static MTL4FunctionDescriptor *
+wmt4_fn_desc_from_func(id<MTLFunction> fn) {
+  if (!fn)
+    return nil;
+  WMT4FuncMeta *meta = objc_getAssociatedObject(fn, &g_wmt4_fn_meta_key);
+  if (!meta || !meta.library || !meta.name)
+    return nil;
+  MTL4LibraryFunctionDescriptor *libDesc = [[MTL4LibraryFunctionDescriptor alloc] init];
+  libDesc.library = meta.library;
+  libDesc.name = meta.name;
+  if (meta.constants) {
+    MTL4SpecializedFunctionDescriptor *specDesc = [[MTL4SpecializedFunctionDescriptor alloc] init];
+    specDesc.functionDescriptor = libDesc;
+    specDesc.constantValues = meta.constants;
+    [libDesc release];
+    return specDesc;
+  }
+  return libDesc;
+}
+
+static struct {
+  bool initialized;
+  bool on;
+  bool archive_on;
+  bool trace;
+  id<MTLDevice> device;
+  id<MTL4Compiler> base_compiler;
+  id<MTL4Compiler> spec_compiler;
+  id<MTL4PipelineDataSetSerializer> serializer;
+  NSMutableArray<id<MTL4Archive>> *lookup_archives;
+  NSMutableDictionary<NSString *, WMT4BasePSOEntry *> *base_cache;
+  NSString *dir;
+  NSString *session;
+  uint32_t chunk;
+  _Atomic uint32_t pending;
+  _Atomic uint32_t exact_hits;
+  _Atomic uint32_t base_cache_hits;
+  _Atomic uint32_t archive_base_hits;
+  _Atomic uint32_t base_misses;
+  _Atomic uint32_t spec_count;
+  _Atomic uint32_t comp_hits;
+  _Atomic uint32_t comp_misses;
+  _Atomic uint32_t fallbacks;
+  _Atomic uint64_t base_compile_ns;
+  _Atomic uint64_t spec_compile_ns;
+  uint64_t idle_ns;
+  uint64_t flush_ns;
+  uint64_t last_write_ns;
+  uint64_t max_bytes;
+  dispatch_source_t timer;
+} fw_dxmt_m4c;
+
+static pthread_mutex_t fw_dxmt_m4c_init_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t fw_dxmt_m4c_base_lock = PTHREAD_MUTEX_INITIALIZER;
+static const NSUInteger WMT4_BASE_CACHE_MAX = 4096;
+
+API_AVAILABLE(macos(26.0))
+static void
+fw_dxmt_m4c_prune(bool startup) {
+  if (!fw_dxmt_m4c.dir || (!startup && !fw_dxmt_m4c.max_bytes))
+    return;
+  @autoreleasepool {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:fw_dxmt_m4c.dir error:nil];
+    if (!names)
+      return;
+    NSMutableArray<NSDictionary *> *chunks = [NSMutableArray array];
+    uint64_t total_bytes = 0;
+    for (NSString *name in names) {
+      NSString *full = [fw_dxmt_m4c.dir stringByAppendingPathComponent:name];
+      if (startup && [name hasSuffix:@".tmp"]) {
+        [fm removeItemAtPath:full error:nil];
+        continue;
+      }
+      if (!fw_dxmt_m4c.max_bytes ||
+          (![name hasSuffix:@".mtl4archive"] && ![name hasSuffix:@".mtlarchive"]))
+        continue;
+      NSDictionary *attrs = [fm attributesOfItemAtPath:full error:NULL];
+      if (![attrs[NSFileType] isEqualToString:NSFileTypeRegular])
+        continue;
+      NSDate *mtime = attrs[NSFileModificationDate] ?: [NSDate distantPast];
+      uint64_t fsize = [attrs[NSFileSize] unsignedLongLongValue];
+      total_bytes += fsize;
+      [chunks addObject:@{@"path": full, @"mtime": mtime, @"size": @(fsize)}];
+    }
+    if (total_bytes <= fw_dxmt_m4c.max_bytes)
+      return;
+    [chunks sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+      return [a[@"mtime"] compare:b[@"mtime"]];
+    }];
+    for (NSDictionary *entry in chunks) {
+      if (total_bytes <= fw_dxmt_m4c.max_bytes)
+        break;
+      if ([fm removeItemAtPath:entry[@"path"] error:NULL])
+        total_bytes -= [entry[@"size"] unsignedLongLongValue];
+    }
+  }
+}
+
+API_AVAILABLE(macos(26.0))
+static void
+fw_dxmt_m4c_flush(uint64_t idle_ns, uint64_t wait_ns) {
+  if (!fw_dxmt_m4c.archive_on || atomic_load(&fw_dxmt_m4c.pending) == 0)
+    return;
+  if (!fw_dxmt_gate_begin_write(idle_ns, wait_ns))
+    return;
+  @autoreleasepool {
+    uint32_t count = atomic_load(&fw_dxmt_m4c.pending);
+    if (count > 0 && fw_dxmt_m4c.serializer) {
+      uint32_t idx = ++fw_dxmt_m4c.chunk;
+      NSString *finalName = [NSString stringWithFormat:@"%@-%u.mtl4archive", fw_dxmt_m4c.session, idx];
+      NSString *finalPath = [fw_dxmt_m4c.dir stringByAppendingPathComponent:finalName];
+      NSString *tmpPath = [finalPath stringByAppendingString:@".tmp"];
+      NSURL *tmpURL = [NSURL fileURLWithPath:tmpPath];
+      NSError *err = nil;
+      if ([fw_dxmt_m4c.serializer serializeAsArchiveAndFlushToURL:tmpURL error:&err] && !err) {
+        if (rename([tmpPath fileSystemRepresentation], [finalPath fileSystemRepresentation]) == 0) {
+          if (fw_dxmt_m4c.trace) {
+            uint32_t bm = atomic_load(&fw_dxmt_m4c.base_misses);
+            uint32_t sc = atomic_load(&fw_dxmt_m4c.spec_count);
+            uint64_t bns = atomic_load(&fw_dxmt_m4c.base_compile_ns);
+            uint64_t sns = atomic_load(&fw_dxmt_m4c.spec_compile_ns);
+            fprintf(stderr,
+                    "dxmt-m4c: wrote %s (%u pipelines | exactHits=%u baseCacheHits=%u archBaseHits=%u baseMiss=%u spec=%u compHits=%u compMiss=%u fallbacks=%u avgBaseMs=%.3f avgSpecMs=%.3f)\n",
+                    [finalName UTF8String], count,
+                    atomic_load(&fw_dxmt_m4c.exact_hits),
+                    atomic_load(&fw_dxmt_m4c.base_cache_hits),
+                    atomic_load(&fw_dxmt_m4c.archive_base_hits),
+                    bm, sc,
+                    atomic_load(&fw_dxmt_m4c.comp_hits),
+                    atomic_load(&fw_dxmt_m4c.comp_misses),
+                    atomic_load(&fw_dxmt_m4c.fallbacks),
+                    bm ? (double)bns / (double)bm / 1e6 : 0.0,
+                    sc ? (double)sns / (double)sc / 1e6 : 0.0);
+            fflush(stderr);
+          }
+          NSError *reloadErr = nil;
+          id<MTL4Archive> loaded = [fw_dxmt_m4c.device newArchiveWithURL:[NSURL fileURLWithPath:finalPath] error:&reloadErr];
+          if (loaded) {
+            [fw_dxmt_m4c.lookup_archives insertObject:loaded atIndex:0];
+            [loaded release];
+          }
+          /* Rotate serializer + base_compiler so memory stays bounded. */
+          MTL4PipelineDataSetSerializerDescriptor *sd = [[MTL4PipelineDataSetSerializerDescriptor alloc] init];
+          sd.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+          id<MTL4PipelineDataSetSerializer> freshSer = [fw_dxmt_m4c.device newPipelineDataSetSerializerWithDescriptor:sd];
+          [sd release];
+          if (freshSer) {
+            MTL4CompilerDescriptor *cd = [[MTL4CompilerDescriptor alloc] init];
+            cd.label = @"MaltDXMT4BaseCompiler";
+            cd.pipelineDataSetSerializer = freshSer;
+            id<MTL4Compiler> freshComp = [fw_dxmt_m4c.device newCompilerWithDescriptor:cd error:nil];
+            [cd release];
+            if (freshComp) {
+              [fw_dxmt_m4c.base_compiler release];
+              [fw_dxmt_m4c.serializer release];
+              fw_dxmt_m4c.base_compiler = freshComp;
+              fw_dxmt_m4c.serializer = freshSer;
+            } else {
+              [freshSer release];
+            }
+          }
+          atomic_store(&fw_dxmt_m4c.pending, 0);
+          fw_dxmt_m4c.last_write_ns = fw_dxmt_now_ns();
+          fw_dxmt_m4c_prune(false);
+        } else {
+          unlink([tmpPath fileSystemRepresentation]);
+        }
+      } else {
+        unlink([tmpPath fileSystemRepresentation]);
+        if (fw_dxmt_m4c.trace) {
+          fprintf(stderr, "dxmt-m4c: serialize failed: %s\n",
+                  err ? [[err localizedDescription] UTF8String] : "unknown");
+          fflush(stderr);
+        }
+      }
+    }
+  }
+  fw_dxmt_gate_end_write();
+}
+
+API_AVAILABLE(macos(26.0))
+static void
+fw_dxmt_m4c_atexit(void) {
+  if (!fw_dxmt_m4c.on)
+    return;
+  if (fw_dxmt_m4c.timer) {
+    dispatch_source_cancel(fw_dxmt_m4c.timer);
+    fw_dxmt_m4c.timer = NULL;
+  }
+  if (fw_dxmt_m4c.archive_on)
+    fw_dxmt_m4c_flush(0, 3000000000ull);
+  if (fw_dxmt_m4c.trace) {
+    uint32_t bm = atomic_load(&fw_dxmt_m4c.base_misses);
+    uint32_t sc = atomic_load(&fw_dxmt_m4c.spec_count);
+    uint64_t bns = atomic_load(&fw_dxmt_m4c.base_compile_ns);
+    uint64_t sns = atomic_load(&fw_dxmt_m4c.spec_compile_ns);
+    fprintf(stderr,
+            "[dxmt-m4c] exactHits=%u baseCacheHits=%u archBaseHits=%u baseMiss=%u spec=%u compHits=%u compMiss=%u fallbacks=%u avgBaseMs=%.3f avgSpecMs=%.3f\n",
+            atomic_load(&fw_dxmt_m4c.exact_hits),
+            atomic_load(&fw_dxmt_m4c.base_cache_hits),
+            atomic_load(&fw_dxmt_m4c.archive_base_hits),
+            bm, sc,
+            atomic_load(&fw_dxmt_m4c.comp_hits),
+            atomic_load(&fw_dxmt_m4c.comp_misses),
+            atomic_load(&fw_dxmt_m4c.fallbacks),
+            bm ? (double)bns / (double)bm / 1e6 : 0.0,
+            sc ? (double)sns / (double)sc / 1e6 : 0.0);
+    fflush(stderr);
+  }
+}
+
+API_AVAILABLE(macos(26.0))
+static bool
+fw_dxmt_m4c_ensure_init(id<MTLDevice> device) {
+  int mode = wmt4_compiler_mode();
+  if (mode == 0 || !device)
+    return false;
+  if (__builtin_expect(fw_dxmt_m4c.initialized, 1))
+    return fw_dxmt_m4c.on;
+  pthread_mutex_lock(&fw_dxmt_m4c_init_lock);
+  if (fw_dxmt_m4c.initialized) {
+    bool on = fw_dxmt_m4c.on;
+    pthread_mutex_unlock(&fw_dxmt_m4c_init_lock);
+    return on;
+  }
+  if (![device respondsToSelector:@selector(newCompilerWithDescriptor:error:)] ||
+      ![device respondsToSelector:@selector(newPipelineDataSetSerializerWithDescriptor:)]) {
+    fw_dxmt_m4c.on = false;
+    fw_dxmt_m4c.initialized = true;
+    pthread_mutex_unlock(&fw_dxmt_m4c_init_lock);
+    return false;
+  }
+
+  @autoreleasepool {
+    fw_dxmt_m4c.device = [device retain];
+    fw_dxmt_m4c.trace = (mode == 2) || (fw_dxmt_env_u64("FW_DXMT_PIPELINE_ARCHIVE_LOG", 0) != 0);
+    fw_dxmt_m4c.base_cache = [[NSMutableDictionary alloc] init];
+    fw_dxmt_m4c.lookup_archives = [[NSMutableArray alloc] init];
+
+    const char *env_dir = getenv("FW_DXMT_PIPELINE_ARCHIVE_DIR");
+    if (env_dir && env_dir[0] && !(env_dir[0] == '0' && env_dir[1] == '\0')) {
+      NSString *dir = [NSString stringWithUTF8String:env_dir];
+      NSFileManager *fm = [NSFileManager defaultManager];
+      NSError *dirErr = nil;
+      if ([fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&dirErr]) {
+        fw_dxmt_m4c.dir = [dir retain];
+        fw_dxmt_m4c.idle_ns = fw_dxmt_env_u64("FW_DXMT_PIPELINE_ARCHIVE_IDLE_S", 5) * 1000000000ull;
+        fw_dxmt_m4c.flush_ns = fw_dxmt_env_u64("FW_DXMT_PIPELINE_ARCHIVE_FLUSH_S", 60) * 1000000000ull;
+        fw_dxmt_m4c.max_bytes = fw_dxmt_archive_max_bytes();
+        fw_dxmt_m4c.session = [[NSString stringWithFormat:@"%ld-%d", (long)time(NULL), (int)getpid()] retain];
+        fw_dxmt_m4c.last_write_ns = fw_dxmt_now_ns();
+        fw_dxmt_m4c_prune(true);
+
+        NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:dir error:nil];
+        NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+        for (NSString *name in names) {
+          if (![name hasSuffix:@".mtl4archive"] && ![name hasSuffix:@".mtlarchive"])
+            continue;
+          NSString *full = [dir stringByAppendingPathComponent:name];
+          NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
+          NSDate *mtime = attrs[NSFileModificationDate] ?: [NSDate distantPast];
+          [entries addObject:@{@"path": full, @"mtime": mtime}];
+        }
+        [entries sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+          return [b[@"mtime"] compare:a[@"mtime"]];
+        }];
+        for (NSDictionary *entry in entries) {
+          NSString *path = entry[@"path"];
+          NSError *loadErr = nil;
+          id<MTL4Archive> arch = [device newArchiveWithURL:[NSURL fileURLWithPath:path] error:&loadErr];
+          if (arch && !loadErr) {
+            [fw_dxmt_m4c.lookup_archives addObject:arch];
+            [arch release];
+          } else {
+            if ([path hasSuffix:@".mtl4archive"])
+              [fm removeItemAtPath:path error:nil];
+            if (fw_dxmt_m4c.trace) {
+              fprintf(stderr, "dxmt-m4c: skipped incompatible archive %s\n", [path UTF8String]);
+            }
+          }
+        }
+        MTL4PipelineDataSetSerializerDescriptor *sd = [[MTL4PipelineDataSetSerializerDescriptor alloc] init];
+        sd.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+        fw_dxmt_m4c.serializer = [device newPipelineDataSetSerializerWithDescriptor:sd];
+        [sd release];
+        if (fw_dxmt_m4c.serializer)
+          fw_dxmt_m4c.archive_on = true;
+      }
+    }
+
+    MTL4CompilerDescriptor *bcd = [[MTL4CompilerDescriptor alloc] init];
+    bcd.label = @"MaltDXMT4BaseCompiler";
+    bcd.pipelineDataSetSerializer = fw_dxmt_m4c.serializer;
+    NSError *err1 = nil;
+    fw_dxmt_m4c.base_compiler = [device newCompilerWithDescriptor:bcd error:&err1];
+    [bcd release];
+
+    MTL4CompilerDescriptor *scd = [[MTL4CompilerDescriptor alloc] init];
+    scd.label = @"MaltDXMT4SpecCompiler";
+    NSError *err2 = nil;
+    fw_dxmt_m4c.spec_compiler = [device newCompilerWithDescriptor:scd error:&err2];
+    [scd release];
+
+    if (fw_dxmt_m4c.base_compiler && fw_dxmt_m4c.spec_compiler) {
+      fw_dxmt_m4c.on = true;
+      if (fw_dxmt_m4c.archive_on) {
+        dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0);
+        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+        if (timer) {
+          uint64_t period_ns = fw_dxmt_m4c.flush_ns < 5000000000ull ? fw_dxmt_m4c.flush_ns : 5000000000ull;
+          if (period_ns < 1000000000ull)
+            period_ns = 1000000000ull;
+          dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)period_ns),
+                                    period_ns, 500000000ull);
+          dispatch_source_set_event_handler(timer, ^{
+            if (atomic_load(&fw_dxmt_m4c.pending) == 0)
+              return;
+            uint64_t now = fw_dxmt_now_ns();
+            if (now - fw_dxmt_m4c.last_write_ns >= fw_dxmt_m4c.flush_ns) {
+              fw_dxmt_m4c_flush(fw_dxmt_m4c.idle_ns, 200000000ull);
+            }
+          });
+          dispatch_resume(timer);
+          fw_dxmt_m4c.timer = timer;
+        }
+      }
+      atexit(fw_dxmt_m4c_atexit);
+      if (fw_dxmt_m4c.trace) {
+        fprintf(stderr, "dxmt-m4c: enabled (archive=%d, lookupChunks=%lu, dir=%s)\n",
+                fw_dxmt_m4c.archive_on ? 1 : 0,
+                (unsigned long)fw_dxmt_m4c.lookup_archives.count,
+                fw_dxmt_m4c.dir ? [fw_dxmt_m4c.dir UTF8String] : "none");
+        fflush(stderr);
+      }
+    } else {
+      fw_dxmt_m4c.on = false;
+      fw_dxmt_m4c.archive_on = false;
+    }
+  }
+
+  fw_dxmt_m4c.initialized = true;
+  pthread_mutex_unlock(&fw_dxmt_m4c_init_lock);
+  return fw_dxmt_m4c.on;
+}
+#endif
 
 /* FineWine: whether a picture smaller than its window is to be upscaled by MetalFX. The
  * switch can be thrown while the program runs: FINEWINE_METALFX_AUTO=0 starts with it off,
@@ -845,7 +1260,11 @@ _MTLLibrary_newFunction(void *obj) {
   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
   id<MTLLibrary> library = (id<MTLLibrary>)params->handle;
   NSString *name = [[NSString alloc] initWithCString:(char *)wmt_host_ptr((void *)params->arg) encoding:NSUTF8StringEncoding];
-  params->ret = (obj_handle_t)[library newFunctionWithName:name];
+  id<MTLFunction> fn = [library newFunctionWithName:name];
+#if defined(MAC_OS_VERSION_26_0)
+  wmt4_fn_meta_attach(fn, library, name, nil);
+#endif
+  params->ret = (obj_handle_t)fn;
   [name release];
   return STATUS_SUCCESS;
 }
@@ -883,6 +1302,58 @@ _MTLDevice_newComputePipelineState(void *obj) {
     descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)WMT_HOSTPTR(info->binary_archives_for_lookup.ptr)
                                                     count:info->num_binary_archives_for_lookup];
   } else if (!info->fail_on_binary_archive_miss && !info->binary_archive_for_serialization) {
+#if defined(MAC_OS_VERSION_26_0)
+    if (@available(macOS 26.0, *)) {
+      if (fw_dxmt_m4c_ensure_init(device)) {
+        MTL4FunctionDescriptor *csDesc = wmt4_fn_desc_from_func((id<MTLFunction>)info->compute_function);
+        if (csDesc) {
+          MTL4ComputePipelineDescriptor *m4d = [[MTL4ComputePipelineDescriptor alloc] init];
+          m4d.computeFunctionDescriptor = csDesc;
+          m4d.threadGroupSizeIsMultipleOfThreadExecutionWidth = info->tgsize_is_multiple_of_sgwidth;
+          m4d.supportIndirectCommandBuffers = info->support_indirect_command_buffers
+                                                  ? MTL4IndirectCommandBufferSupportStateEnabled
+                                                  : MTL4IndirectCommandBufferSupportStateDisabled;
+          [csDesc release];
+          struct finewine_shader_activity *fw_p =
+              fw_game_compile_thread ? finewine_shader_pipeline_begin() : NULL;
+          fw_dxmt_gate_build_begin();
+          id<MTLComputePipelineState> pso = nil;
+          bool hit = false;
+          for (id<MTL4Archive> arch in fw_dxmt_m4c.lookup_archives) {
+            NSError *missErr = nil;
+            pso = [arch newComputePipelineStateWithDescriptor:m4d error:&missErr];
+            if (pso) {
+              hit = true;
+              atomic_fetch_add(&fw_dxmt_m4c.comp_hits, 1);
+              break;
+            }
+          }
+          if (!pso) {
+            NSError *m4err = nil;
+            FW_GAME_COMPILE(pso = [fw_dxmt_m4c.base_compiler newComputePipelineStateWithDescriptor:m4d
+                                                                              compilerTaskOptions:nil
+                                                                                            error:&m4err]);
+            if (pso && !m4err) {
+              if (fw_dxmt_m4c.archive_on)
+                atomic_fetch_add(&fw_dxmt_m4c.pending, 1);
+              atomic_fetch_add(&fw_dxmt_m4c.comp_misses, 1);
+            } else {
+              atomic_fetch_add(&fw_dxmt_m4c.fallbacks, 1);
+            }
+          }
+          fw_dxmt_gate_build_end();
+          finewine_shader_pipeline_end(fw_p, hit ? 1 : 0);
+          [m4d release];
+          if (pso) {
+            params->ret_pso = (obj_handle_t)pso;
+            params->ret_error = 0;
+            [descriptor release];
+            return STATUS_SUCCESS;
+          }
+        }
+      }
+    }
+#endif
     fw_dxmt_archive_ensure_init(device);
     use_fw_archive = fw_dxmt_archive.on;
   }
@@ -1128,6 +1599,244 @@ _MTLDevice_newRenderPipelineState(void *obj) {
     descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)WMT_HOSTPTR(info->binary_archives_for_lookup.ptr)
                                                     count:info->num_binary_archives_for_lookup];
   } else if (!info->fail_on_binary_archive_miss && !info->binary_archive_for_serialization) {
+#if defined(MAC_OS_VERSION_26_0)
+    if (@available(macOS 26.0, *)) {
+      if (!info->logic_operation_enabled &&
+          info->tessellation_partition_mode == 0 &&
+          fw_dxmt_m4c_ensure_init(device)) {
+        id<MTLFunction> vs_fn = (id<MTLFunction>)info->vertex_function;
+        id<MTLFunction> fs_fn = (id<MTLFunction>)info->fragment_function;
+        MTL4FunctionDescriptor *vsDesc = wmt4_fn_desc_from_func(vs_fn);
+        MTL4FunctionDescriptor *fsDesc = fs_fn ? wmt4_fn_desc_from_func(fs_fn) : nil;
+        if (vsDesc && (!fs_fn || fsDesc)) {
+          MTL4RenderPipelineDescriptor *exactDesc = [[MTL4RenderPipelineDescriptor alloc] init];
+          exactDesc.vertexFunctionDescriptor = vsDesc;
+          exactDesc.fragmentFunctionDescriptor = fsDesc;
+          exactDesc.rasterSampleCount = info->raster_sample_count;
+          exactDesc.alphaToCoverageState = info->alpha_to_coverage_enabled
+                                               ? MTL4AlphaToCoverageStateEnabled
+                                               : MTL4AlphaToCoverageStateDisabled;
+          exactDesc.rasterizationEnabled = info->rasterization_enabled;
+          exactDesc.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)info->input_primitive_topology;
+          exactDesc.supportIndirectCommandBuffers = info->support_indirect_command_buffers
+                                                        ? MTL4IndirectCommandBufferSupportStateEnabled
+                                                        : MTL4IndirectCommandBufferSupportStateDisabled;
+          for (unsigned i = 0; i < 8; i++) {
+            MTLPixelFormat pf = to_metal_pixel_format(info->colors[i].pixel_format);
+            if (pf == MTLPixelFormatInvalid)
+              continue;
+            exactDesc.colorAttachments[i].pixelFormat = pf;
+            exactDesc.colorAttachments[i].blendingState = info->colors[i].blending_enabled
+                                                              ? MTL4BlendStateEnabled
+                                                              : MTL4BlendStateDisabled;
+            exactDesc.colorAttachments[i].writeMask = (MTLColorWriteMask)info->colors[i].write_mask;
+            exactDesc.colorAttachments[i].alphaBlendOperation = (MTLBlendOperation)info->colors[i].alpha_blend_operation;
+            exactDesc.colorAttachments[i].rgbBlendOperation = (MTLBlendOperation)info->colors[i].rgb_blend_operation;
+            exactDesc.colorAttachments[i].sourceRGBBlendFactor = (MTLBlendFactor)info->colors[i].src_rgb_blend_factor;
+            exactDesc.colorAttachments[i].sourceAlphaBlendFactor = (MTLBlendFactor)info->colors[i].src_alpha_blend_factor;
+            exactDesc.colorAttachments[i].destinationRGBBlendFactor = (MTLBlendFactor)info->colors[i].dst_rgb_blend_factor;
+            exactDesc.colorAttachments[i].destinationAlphaBlendFactor = (MTLBlendFactor)info->colors[i].dst_alpha_blend_factor;
+          }
+
+          struct finewine_shader_activity *fw_p =
+              fw_game_compile_thread ? finewine_shader_pipeline_begin() : NULL;
+          fw_dxmt_gate_build_begin();
+          id<MTLRenderPipelineState> pso = nil;
+          bool hit = false;
+
+          /* Step 1: only use unspecialized base for rasterized pipelines with a fragment shader.
+           * Non-rasterized (SO/marshal) and depth-only passes have no color blend state to specialize
+           * and hit .mtl4archive cleanly with exactDesc. */
+          bool use_unspec = (info->rasterization_enabled && fs_fn != nil);
+          NSString *baseKey = nil;
+          id<MTLRenderPipelineState> basePSO = nil;
+          bool had_cached = false;
+          if (use_unspec) {
+            baseKey = [NSString stringWithFormat:@"%p:%p:%u:%u:%u:%u:%u",
+                       vs_fn, fs_fn,
+                       (unsigned)info->raster_sample_count,
+                       (unsigned)(info->alpha_to_coverage_enabled ? 1 : 0),
+                       (unsigned)(info->rasterization_enabled ? 1 : 0),
+                       (unsigned)info->input_primitive_topology,
+                       (unsigned)(info->support_indirect_command_buffers ? 1 : 0)];
+            pthread_mutex_lock(&fw_dxmt_m4c_base_lock);
+            WMT4BasePSOEntry *cached = [fw_dxmt_m4c.base_cache objectForKey:baseKey];
+            if (cached && cached.basePSO) {
+              basePSO = [cached.basePSO retain];
+              had_cached = true;
+            }
+            pthread_mutex_unlock(&fw_dxmt_m4c_base_lock);
+            if (had_cached) {
+              atomic_fetch_add(&fw_dxmt_m4c.base_cache_hits, 1);
+              hit = true;
+            }
+          }
+
+          /* Step 2: check archives (unspecialized base first if use_unspec, then exact match). */
+          MTL4RenderPipelineDescriptor *baseDesc = nil;
+          if (!basePSO && fw_dxmt_m4c.lookup_archives.count > 0) {
+            if (use_unspec) {
+              baseDesc = [[MTL4RenderPipelineDescriptor alloc] init];
+              baseDesc.vertexFunctionDescriptor = vsDesc;
+              baseDesc.fragmentFunctionDescriptor = fsDesc;
+              baseDesc.rasterSampleCount = info->raster_sample_count;
+              baseDesc.alphaToCoverageState = exactDesc.alphaToCoverageState;
+              baseDesc.rasterizationEnabled = info->rasterization_enabled;
+              baseDesc.inputPrimitiveTopology = exactDesc.inputPrimitiveTopology;
+              baseDesc.supportIndirectCommandBuffers = exactDesc.supportIndirectCommandBuffers;
+              for (unsigned i = 0; i < 8; i++) {
+                baseDesc.colorAttachments[i].pixelFormat = MTLPixelFormatUnspecialized;
+                baseDesc.colorAttachments[i].blendingState = MTL4BlendStateUnspecialized;
+                baseDesc.colorAttachments[i].sourceRGBBlendFactor = MTLBlendFactorUnspecialized;
+                baseDesc.colorAttachments[i].destinationRGBBlendFactor = MTLBlendFactorUnspecialized;
+                baseDesc.colorAttachments[i].rgbBlendOperation = MTLBlendOperationUnspecialized;
+                baseDesc.colorAttachments[i].sourceAlphaBlendFactor = MTLBlendFactorUnspecialized;
+                baseDesc.colorAttachments[i].destinationAlphaBlendFactor = MTLBlendFactorUnspecialized;
+                baseDesc.colorAttachments[i].alphaBlendOperation = MTLBlendOperationUnspecialized;
+                baseDesc.colorAttachments[i].writeMask = MTLColorWriteMaskUnspecialized;
+              }
+              for (id<MTL4Archive> arch in fw_dxmt_m4c.lookup_archives) {
+                NSError *missErr = nil;
+                basePSO = [arch newRenderPipelineStateWithDescriptor:baseDesc error:&missErr];
+                if (basePSO) {
+                  atomic_fetch_add(&fw_dxmt_m4c.archive_base_hits, 1);
+                  hit = true;
+                  break;
+                }
+              }
+            }
+            if (!basePSO) {
+              for (id<MTL4Archive> arch in fw_dxmt_m4c.lookup_archives) {
+                NSError *missErr = nil;
+                pso = [arch newRenderPipelineStateWithDescriptor:exactDesc error:&missErr];
+                if (pso) {
+                  atomic_fetch_add(&fw_dxmt_m4c.exact_hits, 1);
+                  hit = true;
+                  break;
+                }
+              }
+            }
+          }
+
+          /* Step 3: compile unspecialized base (or exactDesc for non-rasterized/depth-only) via base_compiler. */
+          if (!pso && !basePSO) {
+            if (use_unspec) {
+              if (!baseDesc) {
+                baseDesc = [[MTL4RenderPipelineDescriptor alloc] init];
+                baseDesc.vertexFunctionDescriptor = vsDesc;
+                baseDesc.fragmentFunctionDescriptor = fsDesc;
+                baseDesc.rasterSampleCount = info->raster_sample_count;
+                baseDesc.alphaToCoverageState = exactDesc.alphaToCoverageState;
+                baseDesc.rasterizationEnabled = info->rasterization_enabled;
+                baseDesc.inputPrimitiveTopology = exactDesc.inputPrimitiveTopology;
+                baseDesc.supportIndirectCommandBuffers = exactDesc.supportIndirectCommandBuffers;
+                for (unsigned i = 0; i < 8; i++) {
+                  baseDesc.colorAttachments[i].pixelFormat = MTLPixelFormatUnspecialized;
+                  baseDesc.colorAttachments[i].blendingState = MTL4BlendStateUnspecialized;
+                  baseDesc.colorAttachments[i].sourceRGBBlendFactor = MTLBlendFactorUnspecialized;
+                  baseDesc.colorAttachments[i].destinationRGBBlendFactor = MTLBlendFactorUnspecialized;
+                  baseDesc.colorAttachments[i].rgbBlendOperation = MTLBlendOperationUnspecialized;
+                  baseDesc.colorAttachments[i].sourceAlphaBlendFactor = MTLBlendFactorUnspecialized;
+                  baseDesc.colorAttachments[i].destinationAlphaBlendFactor = MTLBlendFactorUnspecialized;
+                  baseDesc.colorAttachments[i].alphaBlendOperation = MTLBlendOperationUnspecialized;
+                  baseDesc.colorAttachments[i].writeMask = MTLColorWriteMaskUnspecialized;
+                }
+              }
+              uint64_t t0 = fw_dxmt_now_ns();
+              NSError *berr = nil;
+              FW_GAME_COMPILE(basePSO = [fw_dxmt_m4c.base_compiler newRenderPipelineStateWithDescriptor:baseDesc
+                                                                                   compilerTaskOptions:nil
+                                                                                                 error:&berr]);
+              uint64_t dt = fw_dxmt_now_ns() - t0;
+              if (basePSO && !berr) {
+                atomic_fetch_add(&fw_dxmt_m4c.base_compile_ns, dt);
+                atomic_fetch_add(&fw_dxmt_m4c.base_misses, 1);
+                if (fw_dxmt_m4c.trace && dt >= 5000000ull) {
+                  WMT4FuncMeta *vm = objc_getAssociatedObject(vs_fn, &g_wmt4_fn_meta_key);
+                  WMT4FuncMeta *fm = fs_fn ? objc_getAssociatedObject(fs_fn, &g_wmt4_fn_meta_key) : nil;
+                  fprintf(stderr, "dxmt-m4c: slowBase vs=%s fs=%s dt=%.2fms\n",
+                          vm && vm.name ? [vm.name UTF8String] : "nil",
+                          fm && fm.name ? [fm.name UTF8String] : "nil",
+                          (double)dt / 1e6);
+                  fflush(stderr);
+                }
+                if (fw_dxmt_m4c.archive_on)
+                  atomic_fetch_add(&fw_dxmt_m4c.pending, 1);
+              }
+            } else {
+              uint64_t t0 = fw_dxmt_now_ns();
+              NSError *eerr = nil;
+              FW_GAME_COMPILE(pso = [fw_dxmt_m4c.base_compiler newRenderPipelineStateWithDescriptor:exactDesc
+                                                                               compilerTaskOptions:nil
+                                                                                             error:&eerr]);
+              uint64_t dt = fw_dxmt_now_ns() - t0;
+              if (pso && !eerr) {
+                atomic_fetch_add(&fw_dxmt_m4c.base_compile_ns, dt);
+                atomic_fetch_add(&fw_dxmt_m4c.base_misses, 1);
+                if (fw_dxmt_m4c.archive_on)
+                  atomic_fetch_add(&fw_dxmt_m4c.pending, 1);
+              }
+            }
+          }
+
+          /* Cache newly acquired basePSO (from archive or compile) for subsequent variants. */
+          if (use_unspec && basePSO && !had_cached) {
+            pthread_mutex_lock(&fw_dxmt_m4c_base_lock);
+            WMT4BasePSOEntry *existing = [fw_dxmt_m4c.base_cache objectForKey:baseKey];
+            if (existing && existing.basePSO) {
+              [basePSO release];
+              basePSO = [existing.basePSO retain];
+            } else if (fw_dxmt_m4c.base_cache.count < WMT4_BASE_CACHE_MAX) {
+              WMT4BasePSOEntry *e = [[WMT4BasePSOEntry alloc] init];
+              e.vsFunc = vs_fn;
+              e.fsFunc = fs_fn;
+              e.basePSO = basePSO;
+              [fw_dxmt_m4c.base_cache setObject:e forKey:baseKey];
+              [e release];
+            }
+            pthread_mutex_unlock(&fw_dxmt_m4c_base_lock);
+          }
+
+          /* Step 4: specialize exact (pixelFormat, blend, writeMask) variant (~0.04-0.25 ms). */
+          if (!pso && basePSO) {
+            uint64_t t0 = fw_dxmt_now_ns();
+            NSError *serr = nil;
+            pso = [fw_dxmt_m4c.spec_compiler newRenderPipelineStateBySpecializationWithDescriptor:exactDesc
+                                                                                         pipeline:basePSO
+                                                                                            error:&serr];
+            uint64_t dt = fw_dxmt_now_ns() - t0;
+            if (pso && !serr) {
+              atomic_fetch_add(&fw_dxmt_m4c.spec_compile_ns, dt);
+              atomic_fetch_add(&fw_dxmt_m4c.spec_count, 1);
+            } else {
+              pso = nil;
+            }
+          }
+
+          if (!pso)
+            atomic_fetch_add(&fw_dxmt_m4c.fallbacks, 1);
+
+          [basePSO release];
+          [baseDesc release];
+          [exactDesc release];
+          [vsDesc release];
+          [fsDesc release];
+          fw_dxmt_gate_build_end();
+          finewine_shader_pipeline_end(fw_p, hit ? 1 : 0);
+
+          if (pso) {
+            params->ret_pso = (obj_handle_t)pso;
+            params->ret_error = 0;
+            [descriptor release];
+            return STATUS_SUCCESS;
+          }
+        } else {
+          [vsDesc release];
+          [fsDesc release];
+        }
+      }
+    }
+#endif
     fw_dxmt_archive_ensure_init(device);
     use_fw_archive = fw_dxmt_archive.on;
   }
@@ -4242,7 +4951,11 @@ _MTLLibrary_newFunctionWithConstants(void *obj) {
   for (uint64_t i = 0; i < params->num_constants; i++)
     [values setConstantValue:WMT_HOSTPTR(constants[i].data.ptr) type:(MTLDataType)constants[i].type atIndex:constants[i].index];
 
-  params->ret = (obj_handle_t)[library newFunctionWithName:name constantValues:values error:&err];
+  id<MTLFunction> fn = [library newFunctionWithName:name constantValues:values error:&err];
+#if defined(MAC_OS_VERSION_26_0)
+  wmt4_fn_meta_attach(fn, library, name, values);
+#endif
+  params->ret = (obj_handle_t)fn;
   params->ret_error = (obj_handle_t)[err retain];
   [name release];
   [values release];
@@ -6468,8 +7181,9 @@ _WMT4Backend_destroy(void *obj) {
     uint64_t gcnt = atomic_load_explicit(&b->gpu_commit_count, memory_order_relaxed);
     uint64_t gns = atomic_load_explicit(&b->gpu_ns_total, memory_order_relaxed);
     if (b->trace || gcnt > 0) {
-      fprintf(stderr, "[dxmt-m4-gpu] commits=%llu avgGpuCommitMs=%.3f\n",
-              (unsigned long long)gcnt, gcnt ? (double)gns / (double)gcnt / 1e6 : 0.0);
+      fprintf(stderr, "[dxmt-m4-gpu] commits=%llu avgGpuCommitMs=%.3f parallelPasses=%llu\n",
+              (unsigned long long)gcnt, gcnt ? (double)gns / (double)gcnt / 1e6 : 0.0,
+              (unsigned long long)b->parallel_pass_count);
       fflush(stderr);
     }
     free(b->rs_seen.keys);

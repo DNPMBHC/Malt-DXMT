@@ -2115,16 +2115,17 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer &cmdbuf, uint64_t seqI
     WMT4Backend_getInfo(m4_backend_, &info);
     auto &st = currentFrameStatistics();
     double prep_ms = st.encode_prepare_interval.count() / 1000000.0;
-    double flush_ms = (st.encode_flush_interval - st.drawable_blocking_interval).count() / 1000000.0;
+    double flush_ms = st.encode_flush_interval.count() / 1000000.0;
+    double blk_ms = st.drawable_blocking_interval.count() / 1000000.0;
     fprintf(stderr,
-            "[dxmt-m4] submits=%llu passes=%llu splits=%llu stateSkip=%llu fallbackRS=%llu maxAllocKB=%llu prepMs=%.2f flushMs=%.2f\n",
+            "[dxmt-m4] submits=%llu passes=%llu splits=%llu stateSkip=%llu fallbackRS=%llu maxAllocKB=%llu prepMs=%.2f flushMs=%.2f blkMs=%.2f\n",
             (unsigned long long)info.submit_count,
             (unsigned long long)info.pass_count,
             (unsigned long long)info.split_count,
             (unsigned long long)info.state_skip_count,
             (unsigned long long)info.fallback_residency_adds,
             (unsigned long long)(info.max_allocator_bytes / 1024),
-            prep_ms, flush_ms);
+            prep_ms, flush_ms, blk_ms);
     fflush(stderr);
   }
   if (trace_enabled_ && (batch_encode_calls_ == 1 || (batch_encode_calls_ % 120) == 0) && batch_encode_calls_ > 0) {
