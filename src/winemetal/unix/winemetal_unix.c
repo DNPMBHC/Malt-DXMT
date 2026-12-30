@@ -7366,10 +7366,21 @@ _WMT4Backend_destroy(void *obj) {
     struct wmt4_backend *b = (struct wmt4_backend *)params->handle;
     if (!b)
       return STATUS_SUCCESS;
+    int any_slot_timeout = 0;
     for (uint32_t i = 0; i < b->slot_count; i++) {
       if (b->slots[i].sem) {
-        dispatch_semaphore_wait(b->slots[i].sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
-        dispatch_release(b->slots[i].sem);
+        long waited = dispatch_semaphore_wait(b->slots[i].sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+        if (waited == 0) {
+          /* Restore count to its initial value (1) before releasing, or libdispatch traps with SIGILL. */
+          dispatch_semaphore_signal(b->slots[i].sem);
+          dispatch_release(b->slots[i].sem);
+          b->slots[i].sem = NULL;
+        } else {
+          any_slot_timeout = 1;
+          fprintf(stderr, "[dxmt-m4] WARN: slot %u still in flight on destroy; skipping release to avoid UAF\n", i);
+          fflush(stderr);
+          continue;
+        }
       }
       wmt4_slot_clear_temps(b, &b->slots[i]);
       free(b->slots[i].temp_bufs.items);
@@ -7394,6 +7405,8 @@ _WMT4Backend_destroy(void *obj) {
               (unsigned long long)b->parallel_pass_count);
       fflush(stderr);
     }
+    if (any_slot_timeout)
+      return STATUS_SUCCESS;
     free(b->rs_seen.keys);
     if (b->temp_rs) {
       [b->queue removeResidencySet:b->temp_rs];
