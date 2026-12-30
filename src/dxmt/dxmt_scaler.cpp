@@ -13,10 +13,26 @@ SpatialScaler::decRef() {
     delete this;
 }
 
-SpatialScaler::SpatialScaler(WMT::Device device, const WMTFXSpatialScalerInfo &info) {
+SpatialScaler::SpatialScaler(WMT::Device device, const WMTFXSpatialScalerInfo &info) : info_(info) {
   scaler_ = device.newSpatialScaler(info);
   fence_ = device.newFence();
 };
+
+SpatialScaler::~SpatialScaler() {
+  if (m4_scaler_ != NULL_OBJECT_HANDLE) {
+    NSObject_release(m4_scaler_);
+    m4_scaler_ = NULL_OBJECT_HANDLE;
+  }
+}
+
+obj_handle_t
+SpatialScaler::m4Scaler(obj_handle_t m4_backend) {
+  if (!m4_scaler_tried_ && m4_backend != NULL_OBJECT_HANDLE) {
+    m4_scaler_tried_ = true;
+    m4_scaler_ = WMT4Backend_newSpatialScaler(m4_backend, &info_);
+  }
+  return m4_scaler_;
+}
 
 void
 TemporalScaler::incRef() {

@@ -1528,3 +1528,41 @@ WMT4CounterHeap_resolve(
   UNIX_CALL(162, &params);
   return params.ret_ok;
 }
+
+WINEMETAL_API obj_handle_t
+WMT4Backend_newSpatialScaler(
+    obj_handle_t backend, const struct WMTFXSpatialScalerInfo *info
+) {
+  struct unixcall_wmt4_new_spatial_scaler params;
+  params.backend = backend;
+  WMT_MEMPTR_SET(params.info, (void *)info);
+  params.ret = NULL_OBJECT_HANDLE;
+  UNIX_CALL(163, &params);
+  return params.ret;
+}
+
+WINEMETAL_API uint32_t
+WMT4Backend_submitBatchPresent(
+    obj_handle_t backend, const struct WMTBatchPassDesc *passes, uint32_t pass_count,
+    const struct WMT4EventWait *waits, uint32_t wait_count,
+    obj_handle_t signal_event, uint64_t signal_value,
+    obj_handle_t completion_monitor, uint64_t completion_seq,
+    obj_handle_t drawable, double after_duration
+) {
+  struct unixcall_wmt4_submit_batch_present params;
+  params.backend = backend;
+  WMT_MEMPTR_SET(params.passes, (void *)passes);
+  params.pass_count = pass_count;
+  params.wait_count = wait_count;
+  WMT_MEMPTR_SET(params.waits, (void *)waits);
+  params.signal_event = signal_event;
+  params.signal_value = signal_value;
+  params.completion_monitor = completion_monitor;
+  params.completion_seq = completion_seq;
+  params.drawable = drawable;
+  params.after_duration = after_duration;
+  params.ret_status = 0;
+  params.reserved = 0;
+  UNIX_CALL(164, &params);
+  return params.ret_status;
+}

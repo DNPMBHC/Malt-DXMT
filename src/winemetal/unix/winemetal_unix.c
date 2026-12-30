@@ -3045,6 +3045,8 @@ _MTLCommandBuffer_encodeBatch(void *obj) {
         break;
       case WMTBatchPassTimestamp:
         break;
+      case WMTBatchPassSpatialScale:
+        break;
       }
     }
   }
@@ -5741,6 +5743,7 @@ struct wmt4_rs_table {
 struct wmt4_backend {
   id<MTLDevice> device;
   id<MTL4CommandQueue> queue;
+  id<MTL4Compiler> fx_compiler;
   id<MTLResidencySet> external_rs;
   id<MTLResidencySet> fallback_rs;
   int fallback_rs_dirty;
@@ -6878,7 +6881,8 @@ wmt4_encode_compute_commands(
 API_AVAILABLE(macos(26.0))
 static void
 wmt4_encode_blit_commands(
-    struct wmt4_backend *b, id<MTL4ComputeCommandEncoder> enc, const struct wmtcmd_base *next
+    struct wmt4_backend *b, id<MTL4ComputeCommandEncoder> enc, const struct wmtcmd_base *next,
+    int skip_dst_rs
 ) {
   while (next) {
     switch ((enum WMTBlitCommandType)next->type) {
@@ -6955,7 +6959,8 @@ wmt4_encode_blit_commands(
     case WMTBlitCommandCopyTexture: {
       struct wmtcmd_blit_copy_texture *body = (struct wmtcmd_blit_copy_texture *)next;
       wmt4_rs_ensure(b, (id<MTLTexture>)body->src);
-      wmt4_rs_ensure(b, (id<MTLTexture>)body->dst);
+      if (!skip_dst_rs)
+        wmt4_rs_ensure(b, (id<MTLTexture>)body->dst);
       [enc copyFromTexture:(id<MTLTexture>)body->src toTexture:(id<MTLTexture>)body->dst];
       break;
     }
@@ -7383,6 +7388,7 @@ _WMT4Backend_destroy(void *obj) {
       [b->external_rs release];
     }
     [b->queue release];
+    [b->fx_compiler release];
     [b->rpd_scratch release];
     [b->device release];
     free(b);
@@ -7396,7 +7402,8 @@ wmt4_submit_batch_core(
     obj_handle_t backend_handle, const struct WMTBatchPassDesc *passes, uint32_t count,
     const struct WMT4EventWait *waits, uint32_t wait_count,
     obj_handle_t signal_event, uint64_t signal_value,
-    obj_handle_t completion_monitor, uint64_t completion_seq
+    obj_handle_t completion_monitor, uint64_t completion_seq,
+    obj_handle_t present_drawable, double present_after
 ) {
   uint32_t ret_status = 0;
 #if defined(MAC_OS_VERSION_26_0)
@@ -7686,7 +7693,7 @@ wmt4_submit_batch_core(
           }
           open_ce_is_compute = 0;
           if (cmd_head)
-            wmt4_encode_blit_commands(b, open_ce, cmd_head);
+            wmt4_encode_blit_commands(b, open_ce, cmd_head, (p->flags & WMTBatchFlagDstNoResidency) ? 1 : 0);
           if (has_uf) {
             for (uint32_t f = 0; f < p->update_fences_pre_count; f++)
               [open_ce updateFence:(id<MTLFence>)u_pre[f] afterEncoderStages:MTLStageBlit];
@@ -7726,6 +7733,37 @@ wmt4_submit_batch_core(
             cb_has_work = 1;
           }
           break;
+        case WMTBatchPassSpatialScale: {
+          const struct wmt4_spatial_scale_cmd *sc = (const struct wmt4_spatial_scale_cmd *)cmd_head;
+          if (sc && sc->scaler && sc->color && sc->output) {
+            cb_has_work = 1;
+            if (open_ce) { [open_ce endEncoding]; open_ce = nil; }
+            id<MTL4FXSpatialScaler> scaler = (id<MTL4FXSpatialScaler>)sc->scaler;
+            id<MTLTexture> color = (id<MTLTexture>)sc->color;
+            id<MTLTexture> output = (id<MTLTexture>)sc->output;
+            wmt4_rs_ensure(b, color);
+            wmt4_rs_ensure(b, output);
+            {
+              id<MTL4ComputeCommandEncoder> be = [slot->cmdbuf computeCommandEncoder];
+              for (uint32_t f = 0; f < p->wait_fences_pre_count; f++)
+                [be waitForFence:(id<MTLFence>)w_pre[f] beforeEncoderStages:MTLStageBlit];
+              [be barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
+              [be endEncoding];
+            }
+            scaler.colorTexture = color;
+            scaler.outputTexture = output;
+            scaler.fence = nil;
+            [scaler encodeToCommandBuffer:slot->cmdbuf];
+            {
+              id<MTL4ComputeCommandEncoder> ee = [slot->cmdbuf computeCommandEncoder];
+              [ee barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
+              for (uint32_t f = 0; f < p->update_fences_pre_count; f++)
+                [ee updateFence:(id<MTLFence>)u_pre[f] afterEncoderStages:MTLStageBlit];
+              [ee endEncoding];
+            }
+          }
+          break;
+        }
         }
       }
       if (open_ce) { [open_ce endEncoding]; open_ce = nil; }
@@ -7735,6 +7773,9 @@ wmt4_submit_batch_core(
         [b->fallback_rs commit];
         b->fallback_rs_dirty = 0;
       }
+
+      if (present_drawable)
+        [b->queue waitForDrawable:(id<MTLDrawable>)present_drawable];
 
       malt_completion_monitor_t *mon = (malt_completion_monitor_t *)completion_monitor;
       if (mon)
@@ -7764,6 +7805,19 @@ wmt4_submit_batch_core(
       id<MTL4CommandBuffer> cb = slot->cmdbuf;
       [b->queue commit:&cb count:1 options:opts];
       [opts release];
+      if (present_drawable) {
+        [b->queue signalDrawable:(id<MTLDrawable>)present_drawable];
+        malt_attach_scanout_probe((id<MTLDrawable>)present_drawable);
+        if (present_after > 0.0)
+          [(id<MTLDrawable>)present_drawable presentAfterMinimumDuration:present_after];
+        else
+          [(id<MTLDrawable>)present_drawable present];
+        if (b->rpd_color_mask & 1u) {
+          b->rpd_scratch.colorAttachments[0].texture = nil;
+          b->rpd_scratch.colorAttachments[0].resolveTexture = nil;
+          b->rpd_color_mask &= (uint8_t)~1u;
+        }
+      }
       if (signal_event)
         [b->queue signalEvent:(id<MTLEvent>)signal_event value:signal_value];
 
@@ -7782,7 +7836,8 @@ _WMT4Backend_submitBatch(void *obj) {
   params->ret_status = wmt4_submit_batch_core(
       params->backend, WMT_HOSTPTR(params->passes.ptr), params->pass_count,
       WMT_HOSTPTR(params->waits.ptr), params->wait_count,
-      params->signal_event, params->signal_value, NULL_OBJECT_HANDLE, 0
+      params->signal_event, params->signal_value, NULL_OBJECT_HANDLE, 0,
+      NULL_OBJECT_HANDLE, 0.0
   );
   return STATUS_SUCCESS;
 }
@@ -7794,7 +7849,8 @@ _WMT4Backend_submitBatchEx(void *obj) {
       params->backend, WMT_HOSTPTR(params->passes.ptr), params->pass_count,
       WMT_HOSTPTR(params->waits.ptr), params->wait_count,
       params->signal_event, params->signal_value,
-      params->completion_monitor, params->completion_seq
+      params->completion_monitor, params->completion_seq,
+      NULL_OBJECT_HANDLE, 0.0
   );
   return STATUS_SUCCESS;
 }
@@ -7880,6 +7936,59 @@ _WMT4CounterHeap_resolve(void *obj) {
     }
   }
 #endif
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_WMT4Backend_newSpatialScaler(void *obj) {
+  struct unixcall_wmt4_new_spatial_scaler *params = obj;
+  params->ret = NULL_OBJECT_HANDLE;
+#if defined(MAC_OS_VERSION_26_0)
+  if (@available(macOS 26.0, *)) {
+    struct wmt4_backend *b = (struct wmt4_backend *)params->backend;
+    const struct WMTFXSpatialScalerInfo *info = WMT_HOSTPTR(params->info.ptr);
+    if (!b || !b->device || !info || ![MTLFXSpatialScalerDescriptor supportsMetal4FX:b->device])
+      return STATUS_SUCCESS;
+    id<MTL4Compiler> comp = fw_dxmt_m4c.spec_compiler;
+    if (!comp) {
+      if (!b->fx_compiler) {
+        MTL4CompilerDescriptor *cd = [[MTL4CompilerDescriptor alloc] init];
+        NSError *cerr = nil;
+        b->fx_compiler = [b->device newCompilerWithDescriptor:cd error:&cerr];
+        [cd release];
+      }
+      comp = b->fx_compiler;
+    }
+    if (!comp)
+      return STATUS_SUCCESS;
+    MTLFXSpatialScalerDescriptor *desc = [[MTLFXSpatialScalerDescriptor alloc] init];
+    desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
+    desc.outputTextureFormat = to_metal_pixel_format(info->output_format);
+    desc.inputWidth = info->input_width;
+    desc.inputHeight = info->input_height;
+    desc.outputWidth = info->output_width;
+    desc.outputHeight = info->output_height;
+    if (desc.colorTextureFormat == MTLPixelFormatRGBA16Float ||
+        desc.colorTextureFormat == MTLPixelFormatRGBA32Float ||
+        desc.colorTextureFormat == MTLPixelFormatRG11B10Float)
+      desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeHDR;
+    params->ret = (obj_handle_t)[desc newSpatialScalerWithDevice:b->device compiler:comp];
+    [desc release];
+  }
+#endif
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_WMT4Backend_submitBatchPresent(void *obj) {
+  struct unixcall_wmt4_submit_batch_present *params = obj;
+  params->ret_status = wmt4_submit_batch_core(
+      params->backend, WMT_HOSTPTR(params->passes.ptr), params->pass_count,
+      WMT_HOSTPTR(params->waits.ptr), params->wait_count,
+      params->signal_event, params->signal_value,
+      params->completion_monitor, params->completion_seq,
+      params->drawable, params->after_duration
+  );
   return STATUS_SUCCESS;
 }
 
@@ -8047,6 +8156,8 @@ const void *__wine_unix_call_funcs[] = {
     &_WMT4Backend_submitBatchEx,
     &_WMT4Backend_createCounterHeap,
     &_WMT4CounterHeap_resolve,
+    &_WMT4Backend_newSpatialScaler,
+    &_WMT4Backend_submitBatchPresent,
 };
 
 #ifndef DXMT_NATIVE
@@ -8214,5 +8325,7 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_WMT4Backend_submitBatchEx,
     &_WMT4Backend_createCounterHeap,
     &_WMT4CounterHeap_resolve,
+    &_WMT4Backend_newSpatialScaler,
+    &_WMT4Backend_submitBatchPresent,
 };
 #endif

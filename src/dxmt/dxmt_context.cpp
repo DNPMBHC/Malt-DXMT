@@ -1291,9 +1291,11 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer &cmdbuf, uint64_t seqI
   bool chunk_uses_legacy = false;
   bool chunk_used_m4 = false;
   bool m4_finalized = false;
+  obj_handle_t pending_present_drawable = NULL_OBJECT_HANDLE;
+  double pending_present_after = 0.0;
   auto flush_batch_ex = [&](bool finalize_chunk) {
     if (m4_backend_ != NULL_OBJECT_HANDLE && !chunk_uses_legacy) {
-      if (batch.empty() && !finalize_chunk)
+      if (batch.empty() && !finalize_chunk && pending_present_drawable == NULL_OBJECT_HANDLE)
         return;
       if (auto *mgr = residency_mgr_.load(std::memory_order_acquire))
         mgr->flush();
@@ -1311,11 +1313,22 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer &cmdbuf, uint64_t seqI
       uint64_t sig_val = finalize_chunk ? event_seq_id : (m4_handoff_event_ ? ++m4_last_gpu_seq_ : 0);
       obj_handle_t mon = finalize_chunk ? completion_monitor_ : NULL_OBJECT_HANDLE;
       uint64_t mon_seq = finalize_chunk ? completion_seq_ : 0;
-      WMT4Backend_submitBatchEx(
-          m4_backend_, batch.empty() ? nullptr : batch.data(), static_cast<uint32_t>(batch.size()),
-          wait_count ? waits : nullptr, wait_count,
-          sig_ev, sig_val, mon, mon_seq
-      );
+      if (pending_present_drawable != NULL_OBJECT_HANDLE) {
+        WMT4Backend_submitBatchPresent(
+            m4_backend_, batch.empty() ? nullptr : batch.data(), static_cast<uint32_t>(batch.size()),
+            wait_count ? waits : nullptr, wait_count,
+            sig_ev, sig_val, mon, mon_seq,
+            pending_present_drawable, pending_present_after
+        );
+        pending_present_drawable = NULL_OBJECT_HANDLE;
+        pending_present_after = 0.0;
+      } else {
+        WMT4Backend_submitBatchEx(
+            m4_backend_, batch.empty() ? nullptr : batch.data(), static_cast<uint32_t>(batch.size()),
+            wait_count ? waits : nullptr, wait_count,
+            sig_ev, sig_val, mon, mon_seq
+        );
+      }
       if (finalize_chunk)
         m4_finalized = true;
       chunk_used_m4 = true;
@@ -1331,6 +1344,76 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer &cmdbuf, uint64_t seqI
     }
   };
   auto flush_batch = [&]() { flush_batch_ex(false); };
+  auto encode_m4_direct_present = [&](WMT::Texture src, DXMTPresentMetadata metadata, double after,
+                                      FenceSet &w_fences, FenceSet &u_fences,
+                                      Presenter *presenter) -> bool {
+    Presenter::M4DirectPresentInfo info;
+    auto t0 = clock::now();
+    bool ok = presenter->acquireM4DirectPresent(src, info);
+    auto t1 = clock::now();
+    currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
+    if (!ok)
+      return false;
+    active_chunk_fences.merge(u_fences);
+    pending_ts_wait.merge(u_fences);
+    f_w_pre.clear(); f_w_frag.clear(); f_u_pre.clear(); f_u_frag.clear();
+    if (info.fast_copy) {
+      if (wait_ts_fence && timestamp_fence_)
+        f_w_pre.push_back(timestamp_fence_.handle);
+      w_fences.forEach([&](auto id) { f_w_pre.push_back(fence_pool_[id].handle); });
+      u_fences.forEach([&](auto id) { f_u_pre.push_back(fence_pool_[id].handle); });
+      auto *copy_cmd = static_cast<wmtcmd_blit_copy_texture *>(
+          allocate_cpu_heap(sizeof(wmtcmd_blit_copy_texture), 16));
+      *copy_cmd = {};
+      copy_cmd->type = WMTBlitCommandCopyTexture;
+      copy_cmd->next.set(nullptr);
+      copy_cmd->src = src.handle;
+      copy_cmd->dst = info.target_texture.handle;
+      WMTBatchPassDesc bp{};
+      bp.type = WMTBatchPassBlit;
+      bp.flags = WMTBatchFlagDstNoResidency;
+      bp.cmd_head.set(copy_cmd);
+      alloc_fences(f_w_pre, bp.wait_fences_pre, bp.wait_fences_pre_count);
+      alloc_fences(f_u_pre, bp.update_fences_pre, bp.update_fences_pre_count);
+      batch.push_back(bp);
+    } else {
+      if (wait_ts_fence && timestamp_fence_)
+        f_w_frag.push_back(timestamp_fence_.handle);
+      w_fences.forEach([&](auto id) { f_w_frag.push_back(fence_pool_[id].handle); });
+      u_fences.forEach([&](auto id) { f_u_frag.push_back(fence_pool_[id].handle); });
+      auto *rp_storage = static_cast<WMTRenderPassInfo *>(
+          allocate_cpu_heap(sizeof(WMTRenderPassInfo), alignof(WMTRenderPassInfo)));
+      WMT::InitializeRenderPassInfo(*rp_storage);
+      rp_storage->colors[0].load_action = WMTLoadActionDontCare;
+      rp_storage->colors[0].store_action = WMTStoreActionStore;
+      rp_storage->colors[0].texture = info.target_texture;
+      auto *meta = static_cast<DXMTPresentMetadata *>(
+          allocate_cpu_heap(sizeof(DXMTPresentMetadata), alignof(DXMTPresentMetadata)));
+      *meta = metadata;
+      auto *c_tex0 = static_cast<wmtcmd_render_settexture *>(allocate_cpu_heap(sizeof(wmtcmd_render_settexture), 16));
+      auto *c_tex1 = static_cast<wmtcmd_render_settexture *>(allocate_cpu_heap(sizeof(wmtcmd_render_settexture), 16));
+      auto *c_bytes = static_cast<wmtcmd_render_setbytes *>(allocate_cpu_heap(sizeof(wmtcmd_render_setbytes), 16));
+      auto *c_pso = static_cast<wmtcmd_render_setpso *>(allocate_cpu_heap(sizeof(wmtcmd_render_setpso), 16));
+      auto *c_vp = static_cast<wmtcmd_render_setviewport *>(allocate_cpu_heap(sizeof(wmtcmd_render_setviewport), 16));
+      auto *c_draw = static_cast<wmtcmd_render_draw *>(allocate_cpu_heap(sizeof(wmtcmd_render_draw), 16));
+      *c_tex0 = {}; c_tex0->type = WMTRenderCommandSetFragmentTexture; c_tex0->texture = src.handle; c_tex0->index = 0; c_tex0->next.set(c_tex1);
+      *c_tex1 = {}; c_tex1->type = WMTRenderCommandSetFragmentTexture; c_tex1->texture = info.gamma_lut.handle; c_tex1->index = 1; c_tex1->next.set(c_bytes);
+      *c_bytes = {}; c_bytes->type = WMTRenderCommandSetFragmentBytes; c_bytes->bytes.set(meta); c_bytes->length = sizeof(DXMTPresentMetadata); c_bytes->index = 0; c_bytes->next.set(c_pso);
+      *c_pso = {}; c_pso->type = WMTRenderCommandSetPSO; c_pso->pso = info.pso.handle; c_pso->next.set(c_vp);
+      *c_vp = {}; c_vp->type = WMTRenderCommandSetViewport; c_vp->viewport = {0, 0, info.width, info.height, 0, 1}; c_vp->next.set(c_draw);
+      *c_draw = {}; c_draw->type = WMTRenderCommandDraw; c_draw->primitive_type = WMTPrimitiveTypeTriangle; c_draw->vertex_start = 0; c_draw->vertex_count = 3; c_draw->instance_count = 1; c_draw->base_instance = 0; c_draw->next.set(nullptr);
+      WMTBatchPassDesc bp{};
+      bp.type = WMTBatchPassRender;
+      bp.render_pass_info.set(rp_storage);
+      bp.cmd_head.set(c_tex0);
+      alloc_fences(f_w_frag, bp.wait_fences_frag, bp.wait_fences_frag_count);
+      alloc_fences(f_u_frag, bp.update_fences_frag, bp.update_fences_frag_count);
+      batch.push_back(bp);
+    }
+    pending_present_drawable = info.drawable.handle;
+    pending_present_after = after;
+    return true;
+  };
   auto enter_legacy = [&]() {
     flush_batch();
     ensure_legacy_cmdbuf();
@@ -1745,6 +1828,12 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer &cmdbuf, uint64_t seqI
           data->~PresentData();
           break;
         }
+        if (encode_m4_direct_present(
+                data->backbuffer, data->metadata, data->after,
+                data->fence_wait, data->fence_update, data->presenter.ptr())) {
+          data->~PresentData();
+          break;
+        }
       }
       enter_legacy();
       active_chunk_fences.merge(data->fence_update);
@@ -1890,8 +1979,85 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer &cmdbuf, uint64_t seqI
       break;
     }
     case EncoderType::SpatialUpscale: {
-      enter_legacy();
       auto data = static_cast<SpatialUpscaleData *>(current);
+      if (m4_backend_ != NULL_OBJECT_HANDLE && !chunk_uses_legacy && batch_encode_enabled_) {
+        obj_handle_t m4_scaler = data->scaler->m4Scaler(m4_backend_);
+        if (m4_scaler != NULL_OBJECT_HANDLE) {
+          WMT::Texture direct_mailbox_tex{NULL_OBJECT_HANDLE};
+          Presenter::MailboxTicket direct_ticket;
+          bool used_direct_mailbox = false;
+          if (data->presenter && data->allow_mailbox) {
+            used_direct_mailbox =
+                data->presenter->tryAcquireMailboxForUpscale(data->upscaled, direct_mailbox_tex, direct_ticket);
+            if (used_direct_mailbox)
+              data->presenter->ensureMailboxSlotResident(direct_ticket.slot, residency_mgr_.load(std::memory_order_acquire));
+          }
+          WMT::Texture dst_tex = used_direct_mailbox ? direct_mailbox_tex : data->upscaled;
+          auto *sc = static_cast<wmt4_spatial_scale_cmd *>(
+              allocate_cpu_heap(sizeof(wmt4_spatial_scale_cmd), alignof(wmt4_spatial_scale_cmd)));
+          sc->scaler = m4_scaler;
+          sc->color = data->backbuffer.handle;
+          sc->output = dst_tex.handle;
+          sc->fence = data->scaler->fence().handle;
+          f_w_pre.clear(); f_u_pre.clear();
+          if (wait_ts_fence && timestamp_fence_)
+            f_w_pre.push_back(timestamp_fence_.handle);
+          data->fence_wait.forEach([&](auto id) { f_w_pre.push_back(fence_pool_[id].handle); });
+          data->fence_update.forEach([&](auto id) { f_u_pre.push_back(fence_pool_[id].handle); });
+          active_chunk_fences.merge(data->fence_update);
+          pending_ts_wait.merge(data->fence_update);
+          WMTBatchPassDesc bp{};
+          bp.type = WMTBatchPassSpatialScale;
+          bp.cmd_head.set(sc);
+          alloc_fences(f_w_pre, bp.wait_fences_pre, bp.wait_fences_pre_count);
+          alloc_fences(f_u_pre, bp.update_fences_pre, bp.update_fences_pre_count);
+          batch.push_back(bp);
+
+          if (used_direct_mailbox) {
+            direct_ticket.presenter = data->presenter;
+            pending_mailbox_tickets_.push_back(std::move(direct_ticket));
+            data->~SpatialUpscaleData();
+            break;
+          }
+          if (!data->presenter) {
+            data->~SpatialUpscaleData();
+            break;
+          }
+          if (data->allow_mailbox) {
+            WMT::Texture mb_tex{NULL_OBJECT_HANDLE};
+            Presenter::MailboxTicket ticket;
+            if (data->presenter->tryAcquireMailboxFastCopy(data->upscaled, true, mb_tex, ticket)) {
+              data->presenter->ensureMailboxSlotResident(ticket.slot, residency_mgr_.load(std::memory_order_acquire));
+              auto *copy_cmd = static_cast<wmtcmd_blit_copy_texture *>(
+                  allocate_cpu_heap(sizeof(wmtcmd_blit_copy_texture), 16));
+              *copy_cmd = {};
+              copy_cmd->type = WMTBlitCommandCopyTexture;
+              copy_cmd->next.set(nullptr);
+              copy_cmd->src = data->upscaled.handle;
+              copy_cmd->dst = mb_tex.handle;
+              f_w_pre.clear(); f_u_pre.clear();
+              data->fence_update.forEach([&](auto id) { f_w_pre.push_back(fence_pool_[id].handle); });
+              WMTBatchPassDesc cp{};
+              cp.type = WMTBatchPassBlit;
+              cp.cmd_head.set(copy_cmd);
+              alloc_fences(f_w_pre, cp.wait_fences_pre, cp.wait_fences_pre_count);
+              batch.push_back(cp);
+              ticket.presenter = data->presenter;
+              pending_mailbox_tickets_.push_back(std::move(ticket));
+              data->~SpatialUpscaleData();
+              break;
+            }
+          }
+          FenceSet empty_update;
+          if (encode_m4_direct_present(
+                  data->upscaled, data->metadata, data->after,
+                  data->fence_update, empty_update, data->presenter.ptr())) {
+            data->~SpatialUpscaleData();
+            break;
+          }
+        }
+      }
+      enter_legacy();
 
       WMT::Texture direct_mailbox_tex{NULL_OBJECT_HANDLE};
       Presenter::MailboxTicket direct_ticket;

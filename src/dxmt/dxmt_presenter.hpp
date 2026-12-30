@@ -120,6 +120,17 @@ public:
 
   PresentState synchronizeLayerProperties();
 
+  struct M4DirectPresentInfo {
+    WMT::MetalDrawable drawable{NULL_OBJECT_HANDLE};
+    WMT::Texture target_texture{NULL_OBJECT_HANDLE};
+    WMT::Texture gamma_lut{NULL_OBJECT_HANDLE};
+    WMT::RenderPipelineState pso{NULL_OBJECT_HANDLE};
+    double width = 0.0;
+    double height = 0.0;
+    bool fast_copy = false;
+  };
+  bool acquireM4DirectPresent(WMT::Texture src, M4DirectPresentInfo &out);
+
   WMT::MetalDrawable encodeCommands(
       WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
       std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,

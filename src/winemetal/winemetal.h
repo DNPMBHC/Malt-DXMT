@@ -2215,6 +2215,7 @@ enum WMTBatchPassType : uint32_t {
   WMTBatchPassSignalEvent = 3,
   WMTBatchPassWaitEvent = 4,
   WMTBatchPassTimestamp = 5,
+  WMTBatchPassSpatialScale = 6,
 };
 
 enum WMTBatchPassFlags : uint32_t {
@@ -2222,6 +2223,14 @@ enum WMTBatchPassFlags : uint32_t {
   WMTBatchFlagHasTess = 1u << 1,
   WMTBatchFlagHasSO = 1u << 2,
   WMTBatchFlagComputeConcurrent = 1u << 3,
+  WMTBatchFlagDstNoResidency = 1u << 4,
+};
+
+struct wmt4_spatial_scale_cmd {
+  obj_handle_t scaler;
+  obj_handle_t color;
+  obj_handle_t output;
+  obj_handle_t fence;
 };
 
 struct WMTBatchPassDesc {
@@ -2289,6 +2298,16 @@ WINEMETAL_API void WMT4Backend_getInfo(obj_handle_t backend, struct WMT4BackendI
 WINEMETAL_API obj_handle_t WMT4Backend_createCounterHeap(obj_handle_t backend, uint32_t count);
 WINEMETAL_API uint32_t WMT4CounterHeap_resolve(
     obj_handle_t device, obj_handle_t heap, uint32_t start, uint32_t count, uint64_t *out_ns
+);
+WINEMETAL_API obj_handle_t WMT4Backend_newSpatialScaler(
+    obj_handle_t backend, const struct WMTFXSpatialScalerInfo *info
+);
+WINEMETAL_API uint32_t WMT4Backend_submitBatchPresent(
+    obj_handle_t backend, const struct WMTBatchPassDesc *passes, uint32_t pass_count,
+    const struct WMT4EventWait *waits, uint32_t wait_count,
+    obj_handle_t signal_event, uint64_t signal_value,
+    obj_handle_t completion_monitor, uint64_t completion_seq,
+    obj_handle_t drawable, double after_duration
 );
 
 #endif

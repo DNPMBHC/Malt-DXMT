@@ -525,6 +525,28 @@ struct unixcall_wmt4_resolve_counter_heap {
   uint32_t reserved;
 };
 
+struct unixcall_wmt4_new_spatial_scaler {
+  obj_handle_t backend;
+  struct WMTMemoryPointer info;
+  obj_handle_t ret;
+};
+
+struct unixcall_wmt4_submit_batch_present {
+  obj_handle_t backend;
+  struct WMTMemoryPointer passes;
+  uint32_t pass_count;
+  uint32_t wait_count;
+  struct WMTMemoryPointer waits;
+  obj_handle_t signal_event;
+  uint64_t signal_value;
+  obj_handle_t completion_monitor;
+  uint64_t completion_seq;
+  obj_handle_t drawable;
+  double after_duration;
+  uint32_t ret_status;
+  uint32_t reserved;
+};
+
 #pragma pack(pop)
 
 #endif

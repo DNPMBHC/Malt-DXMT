@@ -961,6 +961,40 @@ Presenter::tryAcquireMailboxFastCopy(
   return true;
 }
 
+bool
+Presenter::acquireM4DirectPresent(WMT::Texture src, M4DirectPresentInfo &out) {
+  out = {};
+  if (!src.handle)
+    return false;
+  auto drawable = layer_.nextDrawable();
+  if (!drawable.handle)
+    return false;
+  auto target = drawable.texture();
+  if (!target.handle)
+    return false;
+  bool direct_compatible = !current_pso_is_hdr_ &&
+                           !current_pso_gamma_enabled_ &&
+                           sample_count_ == 1 &&
+                           !Is_sRGBVariant(source_format_) &&
+                           src.width() == (uint64_t)layer_props_.drawable_width &&
+                           src.height() == (uint64_t)layer_props_.drawable_height &&
+                           src.pixelFormat() == layer_props_.pixel_format;
+  out.drawable = drawable;
+  out.target_texture = target;
+  out.gamma_lut = gamma_lut_texture_;
+  out.width = layer_props_.drawable_width;
+  out.height = layer_props_.drawable_height;
+  out.fast_copy = mailbox_fast_copy_ && direct_compatible && !layer_props_.framebuffer_only;
+  if (!out.fast_copy) {
+    out.pso = (src.width() == (uint64_t)out.width && src.height() == (uint64_t)out.height)
+                  ? present_blit_
+                  : present_scale_;
+    if (!out.pso.handle)
+      return false;
+  }
+  return true;
+}
+
 WMT::MetalDrawable
 Presenter::encodeCommands(
     WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
