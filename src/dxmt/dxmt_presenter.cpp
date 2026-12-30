@@ -33,7 +33,8 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
     if (max_drawables == 0)
       max_drawables = 2;
   } else if (policy_mode_ == PresentPolicyMode::Throughput) {
-    async_mailbox_configured_ = true;
+    std::string raw_async = cfg.getOption<std::string>("dxgi.asyncMailbox", "");
+    async_mailbox_configured_ = raw_async.empty() ? true : async_opt;
     mailbox_fast_copy_ = true;
     if (max_drawables == 0)
       max_drawables = 3;
@@ -999,6 +1000,39 @@ Presenter::acquireM4DirectPresent(WMT::Texture src, M4DirectPresentInfo &out) {
     if (!out.pso.handle)
       return false;
   }
+  return true;
+}
+
+bool
+Presenter::tryAcquireMailboxRenderTarget(
+    WMT::Texture src, bool allow_mailbox, M4DirectPresentInfo &out, MailboxTicket &out_ticket
+) {
+  out = {};
+  out_ticket = {};
+  if (!src.handle || !allow_mailbox || !async_mailbox_configured_ ||
+      !mailbox_ready_.load(std::memory_order_acquire))
+    return false;
+  double width = layer_props_.drawable_width;
+  double height = layer_props_.drawable_height;
+  WMT::RenderPipelineState pso =
+      (src.width() == (uint64_t)width && src.height() == (uint64_t)height)
+          ? present_blit_
+          : present_scale_;
+  if (!pso.handle)
+    return false;
+  WMT::Texture mb_tex{NULL_OBJECT_HANDLE};
+  int slot = -1;
+  uint64_t seq = 0;
+  if (!acquireMailboxSlot(mb_tex, slot, seq))
+    return false;
+  out.target_texture = mb_tex;
+  out.gamma_lut = gamma_lut_texture_;
+  out.pso = pso;
+  out.width = width;
+  out.height = height;
+  out.fast_copy = false;
+  out_ticket.slot = slot;
+  out_ticket.seq = seq;
   return true;
 }
 

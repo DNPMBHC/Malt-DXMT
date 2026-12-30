@@ -131,6 +131,9 @@ public:
     bool fast_copy = false;
   };
   bool acquireM4DirectPresent(WMT::Texture src, M4DirectPresentInfo &out);
+  bool tryAcquireMailboxRenderTarget(
+      WMT::Texture src, bool allow_mailbox, M4DirectPresentInfo &out, MailboxTicket &out_ticket
+  );
 
   WMT::MetalDrawable encodeCommands(
       WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata,

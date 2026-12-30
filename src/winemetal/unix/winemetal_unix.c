@@ -5749,6 +5749,9 @@ struct wmt4_backend {
   int fallback_rs_dirty;
   id<MTLResidencySet> temp_rs;
   int temp_rs_dirty;
+  id<MTLResidencySet> drawable_rs;
+  struct { id<MTLTexture> tex; uint64_t last_submit; } drawable_seen[16];
+  uint32_t drawable_seen_count;
   struct wmt4_rs_table rs_seen;
   uint32_t slot_count;
   struct wmt4_slot slots[WMT4_MAX_SLOTS];
@@ -6376,34 +6379,76 @@ wmt4_encode_render_commands_range(
     }
     case WMTRenderCommandSetRasterizerState: {
       struct wmtcmd_render_setrasterizerstate *body = (struct wmtcmd_render_setrasterizerstate *)next;
-      if (s->has_raster && s->fill_mode == body->fill_mode && s->cull_mode == body->cull_mode &&
-          s->depth_clip_mode == body->depth_clip_mode && s->depth_bias == body->depth_bias &&
-          s->slope_scale == body->scole_scale && s->depth_bias_clamp == body->depth_bias_clamp &&
-          s->winding == body->winding) {
-        (*local_skip)++;
+      if (!s->has_raster) {
+        s->has_raster = 1;
+        s->fill_mode = (uint8_t)body->fill_mode;
+        s->cull_mode = (uint8_t)body->cull_mode;
+        s->depth_clip_mode = (uint8_t)body->depth_clip_mode;
+        s->depth_bias = body->depth_bias;
+        s->slope_scale = body->scole_scale;
+        s->depth_bias_clamp = body->depth_bias_clamp;
+        s->winding = (uint8_t)body->winding;
+        [enc setTriangleFillMode:(MTLTriangleFillMode)body->fill_mode];
+        [enc setCullMode:(MTLCullMode)body->cull_mode];
+        [enc setDepthClipMode:(MTLDepthClipMode)body->depth_clip_mode];
+        [enc setDepthBias:body->depth_bias slopeScale:body->scole_scale clamp:body->depth_bias_clamp];
+        [enc setFrontFacingWinding:(MTLWinding)body->winding];
         break;
       }
-      s->has_raster = 1;
-      s->fill_mode = (uint8_t)body->fill_mode;
-      s->cull_mode = (uint8_t)body->cull_mode;
-      s->depth_clip_mode = (uint8_t)body->depth_clip_mode;
-      s->depth_bias = body->depth_bias;
-      s->slope_scale = body->scole_scale;
-      s->depth_bias_clamp = body->depth_bias_clamp;
-      s->winding = (uint8_t)body->winding;
-      [enc setTriangleFillMode:(MTLTriangleFillMode)body->fill_mode];
-      [enc setCullMode:(MTLCullMode)body->cull_mode];
-      [enc setDepthClipMode:(MTLDepthClipMode)body->depth_clip_mode];
-      [enc setDepthBias:body->depth_bias slopeScale:body->scole_scale clamp:body->depth_bias_clamp];
-      [enc setFrontFacingWinding:(MTLWinding)body->winding];
+      int any_changed = 0;
+      if (s->fill_mode != (uint8_t)body->fill_mode) {
+        s->fill_mode = (uint8_t)body->fill_mode;
+        [enc setTriangleFillMode:(MTLTriangleFillMode)body->fill_mode];
+        any_changed = 1;
+      }
+      if (s->cull_mode != (uint8_t)body->cull_mode) {
+        s->cull_mode = (uint8_t)body->cull_mode;
+        [enc setCullMode:(MTLCullMode)body->cull_mode];
+        any_changed = 1;
+      }
+      if (s->depth_clip_mode != (uint8_t)body->depth_clip_mode) {
+        s->depth_clip_mode = (uint8_t)body->depth_clip_mode;
+        [enc setDepthClipMode:(MTLDepthClipMode)body->depth_clip_mode];
+        any_changed = 1;
+      }
+      if (s->depth_bias != body->depth_bias || s->slope_scale != body->scole_scale ||
+          s->depth_bias_clamp != body->depth_bias_clamp) {
+        s->depth_bias = body->depth_bias;
+        s->slope_scale = body->scole_scale;
+        s->depth_bias_clamp = body->depth_bias_clamp;
+        [enc setDepthBias:body->depth_bias slopeScale:body->scole_scale clamp:body->depth_bias_clamp];
+        any_changed = 1;
+      }
+      if (s->winding != (uint8_t)body->winding) {
+        s->winding = (uint8_t)body->winding;
+        [enc setFrontFacingWinding:(MTLWinding)body->winding];
+        any_changed = 1;
+      }
+      if (!any_changed)
+        (*local_skip)++;
       break;
     }
     case WMTRenderCommandSetViewports: {
       struct wmtcmd_render_setviewports *body = (struct wmtcmd_render_setviewports *)next;
       const MTLViewport *vps = (const MTLViewport *)WMT_HOSTPTR(body->viewports.ptr);
-      s->has_viewports = 1; s->has_single_viewport = 0;
-      s->viewports_ptr = vps; s->viewport_count = body->viewport_count;
-      [enc setViewports:vps count:body->viewport_count];
+      if (body->viewport_count == 1 && vps && s->has_single_viewport &&
+          memcmp(&s->single_viewport, vps, sizeof(MTLViewport)) == 0) {
+        (*local_skip)++;
+        break;
+      }
+      if (s->has_viewports && s->viewport_count == body->viewport_count && vps && s->viewports_ptr &&
+          memcmp(s->viewports_ptr, vps, (size_t)body->viewport_count * sizeof(MTLViewport)) == 0) {
+        (*local_skip)++;
+        break;
+      }
+      if (body->viewport_count == 1 && vps) {
+        s->has_single_viewport = 1; s->has_viewports = 0; s->single_viewport = vps[0];
+        b->imp_renc_set_vp(enc, @selector(setViewport:), vps[0]);
+      } else {
+        s->has_viewports = 1; s->has_single_viewport = 0;
+        s->viewports_ptr = vps; s->viewport_count = body->viewport_count;
+        [enc setViewports:vps count:body->viewport_count];
+      }
       break;
     }
     case WMTRenderCommandSetViewport: {
@@ -6420,9 +6465,24 @@ wmt4_encode_render_commands_range(
     case WMTRenderCommandSetScissorRects: {
       struct wmtcmd_render_setscissorrects *body = (struct wmtcmd_render_setscissorrects *)next;
       const MTLScissorRect *srs = (const MTLScissorRect *)WMT_HOSTPTR(body->scissor_rects.ptr);
-      s->has_scissors = 1; s->has_single_scissor = 0;
-      s->scissors_ptr = srs; s->scissor_count = body->rect_count;
-      [enc setScissorRects:srs count:body->rect_count];
+      if (body->rect_count == 1 && srs && s->has_single_scissor &&
+          memcmp(&s->single_scissor, srs, sizeof(MTLScissorRect)) == 0) {
+        (*local_skip)++;
+        break;
+      }
+      if (s->has_scissors && s->scissor_count == body->rect_count && srs && s->scissors_ptr &&
+          memcmp(s->scissors_ptr, srs, (size_t)body->rect_count * sizeof(MTLScissorRect)) == 0) {
+        (*local_skip)++;
+        break;
+      }
+      if (body->rect_count == 1 && srs) {
+        s->has_single_scissor = 1; s->has_scissors = 0; s->single_scissor = srs[0];
+        b->imp_renc_set_sr(enc, @selector(setScissorRect:), srs[0]);
+      } else {
+        s->has_scissors = 1; s->has_single_scissor = 0;
+        s->scissors_ptr = srs; s->scissor_count = body->rect_count;
+        [enc setScissorRects:srs count:body->rect_count];
+      }
       break;
     }
     case WMTRenderCommandSetScissorRect: {
@@ -7412,6 +7472,15 @@ _WMT4Backend_destroy(void *obj) {
       [b->queue removeResidencySet:b->temp_rs];
       [b->temp_rs release];
     }
+    if (b->drawable_rs) {
+      [b->queue removeResidencySet:b->drawable_rs];
+      [b->drawable_rs release];
+    }
+    for (uint32_t i = 0; i < b->drawable_seen_count; i++) {
+      [b->drawable_seen[i].tex release];
+      b->drawable_seen[i].tex = nil;
+    }
+    b->drawable_seen_count = 0;
     if (b->fallback_rs) {
       [b->queue removeResidencySet:b->fallback_rs];
       [b->fallback_rs release];
@@ -7814,8 +7883,57 @@ wmt4_submit_batch_core(
         b->fallback_rs_dirty = 0;
       }
 
-      if (present_drawable)
+      if (present_drawable) {
+        id<MTLTexture> dtex = [(id<MTLDrawable>)present_drawable respondsToSelector:@selector(texture)]
+                                  ? [(id<CAMetalDrawable>)present_drawable texture]
+                                  : nil;
+        if (dtex) {
+          int found = -1;
+          for (uint32_t di = 0; di < b->drawable_seen_count; di++) {
+            if (b->drawable_seen[di].tex == dtex) {
+              b->drawable_seen[di].last_submit = b->submit_count + 1;
+              found = (int)di;
+              break;
+            }
+          }
+          if (found < 0) {
+            if (!b->drawable_rs) {
+              MTLResidencySetDescriptor *drsd = [[MTLResidencySetDescriptor alloc] init];
+              drsd.label = @"MaltDXMT4DrawableRS";
+              drsd.initialCapacity = 16;
+              NSError *derr = nil;
+              b->drawable_rs = [b->device newResidencySetWithDescriptor:drsd error:&derr];
+              [drsd release];
+              if (b->drawable_rs)
+                [b->queue addResidencySet:b->drawable_rs];
+            }
+            if (b->drawable_rs) {
+              if (b->drawable_seen_count >= 16) {
+                uint32_t evict = 0;
+                for (uint32_t di = 1; di < b->drawable_seen_count; di++) {
+                  if (b->drawable_seen[di].last_submit < b->drawable_seen[evict].last_submit)
+                    evict = di;
+                }
+                if (b->submit_count + 1 >= b->drawable_seen[evict].last_submit + b->slot_count) {
+                  [b->drawable_rs removeAllocation:b->drawable_seen[evict].tex];
+                  [b->drawable_seen[evict].tex release];
+                  b->drawable_seen[evict].tex = [dtex retain];
+                  b->drawable_seen[evict].last_submit = b->submit_count + 1;
+                  [b->drawable_rs addAllocation:dtex];
+                  [b->drawable_rs commit];
+                }
+              } else {
+                b->drawable_seen[b->drawable_seen_count].tex = [dtex retain];
+                b->drawable_seen[b->drawable_seen_count].last_submit = b->submit_count + 1;
+                b->drawable_seen_count++;
+                [b->drawable_rs addAllocation:dtex];
+                [b->drawable_rs commit];
+              }
+            }
+          }
+        }
         [b->queue waitForDrawable:(id<MTLDrawable>)present_drawable];
+      }
 
       malt_completion_monitor_t *mon = (malt_completion_monitor_t *)completion_monitor;
       if (mon)

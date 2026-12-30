@@ -1346,14 +1346,21 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer &cmdbuf, uint64_t seqI
   auto flush_batch = [&]() { flush_batch_ex(false); };
   auto encode_m4_direct_present = [&](WMT::Texture src, DXMTPresentMetadata metadata, double after,
                                       FenceSet &w_fences, FenceSet &u_fences,
-                                      Presenter *presenter) -> bool {
+                                      const Rc<Presenter> &presenter, bool allow_mailbox) -> bool {
     Presenter::M4DirectPresentInfo info;
-    auto t0 = clock::now();
-    bool ok = presenter->acquireM4DirectPresent(src, info);
-    auto t1 = clock::now();
-    currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
-    if (!ok)
-      return false;
+    Presenter::MailboxTicket mb_ticket;
+    bool use_mailbox = false;
+    if (allow_mailbox && presenter->tryAcquireMailboxRenderTarget(src, true, info, mb_ticket)) {
+      presenter->ensureMailboxSlotResident(mb_ticket.slot, residency_mgr_.load(std::memory_order_acquire));
+      use_mailbox = true;
+    } else {
+      auto t0 = clock::now();
+      bool ok = presenter->acquireM4DirectPresent(src, info);
+      auto t1 = clock::now();
+      currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
+      if (!ok)
+        return false;
+    }
     presenter->ensureGammaLutResident(residency_mgr_.load(std::memory_order_acquire));
     active_chunk_fences.merge(u_fences);
     pending_ts_wait.merge(u_fences);
@@ -1405,15 +1412,20 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer &cmdbuf, uint64_t seqI
       *c_draw = {}; c_draw->type = WMTRenderCommandDraw; c_draw->primitive_type = WMTPrimitiveTypeTriangle; c_draw->vertex_start = 0; c_draw->vertex_count = 3; c_draw->instance_count = 1; c_draw->base_instance = 0; c_draw->next.set(nullptr);
       WMTBatchPassDesc bp{};
       bp.type = WMTBatchPassRender;
-      bp.flags = WMTBatchFlagDstNoResidency;
+      bp.flags = use_mailbox ? 0 : WMTBatchFlagDstNoResidency;
       bp.render_pass_info.set(rp_storage);
       bp.cmd_head.set(c_tex0);
       alloc_fences(f_w_frag, bp.wait_fences_frag, bp.wait_fences_frag_count);
       alloc_fences(f_u_frag, bp.update_fences_frag, bp.update_fences_frag_count);
       batch.push_back(bp);
     }
-    pending_present_drawable = info.drawable.handle;
-    pending_present_after = after;
+    if (use_mailbox) {
+      mb_ticket.presenter = presenter;
+      pending_mailbox_tickets_.push_back(std::move(mb_ticket));
+    } else {
+      pending_present_drawable = info.drawable.handle;
+      pending_present_after = after;
+    }
     return true;
   };
   auto enter_legacy = [&]() {
@@ -1832,7 +1844,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer &cmdbuf, uint64_t seqI
         }
         if (encode_m4_direct_present(
                 data->backbuffer, data->metadata, data->after,
-                data->fence_wait, data->fence_update, data->presenter.ptr())) {
+                data->fence_wait, data->fence_update, data->presenter, data->allow_mailbox)) {
           data->~PresentData();
           break;
         }
@@ -2053,7 +2065,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer &cmdbuf, uint64_t seqI
           FenceSet empty_update;
           if (encode_m4_direct_present(
                   data->upscaled, data->metadata, data->after,
-                  data->fence_update, empty_update, data->presenter.ptr())) {
+                  data->fence_update, empty_update, data->presenter, data->allow_mailbox)) {
             data->~SpatialUpscaleData();
             break;
           }
